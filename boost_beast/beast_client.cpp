@@ -1,13 +1,18 @@
 #include <boost/asio/detail/chrono.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <locale>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 #include "common/cmd.h"
 #include "common/latency.h"
@@ -16,6 +21,7 @@ namespace beast = boost::beast;  // from <boost/beast.hpp>
 namespace websocket = beast::websocket;  // from <boost/beast/websocket.hpp>
 namespace net = boost::asio;  // from <boost/asio.hpp>
 using tcp = boost::asio::ip::tcp;  // from <boost/asio/ip/tcp.hpp>
+namespace ssl = boost::asio::ssl;
 
 namespace {
 
@@ -28,14 +34,28 @@ struct BenchData {
   bench::LatencyRecorder* latency = nullptr;  // set in push mode
 };
 
+// Secure = wss: the WebSocket runs over an ssl::stream.
+template <bool Secure>
 class ws_client {
-  websocket::stream<beast::tcp_stream> ws_;
+  using stream_t = std::conditional_t<Secure, websocket::stream<ssl::stream<beast::tcp_stream>>,
+                                      websocket::stream<beast::tcp_stream>>;
+
+  stream_t ws_;
   beast::flat_buffer buffer_;
   BenchData* bench_data_;
 
+  static stream_t make_stream(net::io_context& ioc, ssl::context* ctx) {
+    if constexpr (Secure) {
+      return stream_t(ioc.get_executor(), *ctx);
+    } else {
+      return stream_t(ioc.get_executor());
+    }
+  }
+
  public:
   // Resolver and socket require an io_context
-  explicit ws_client(net::io_context& ioc, BenchData* bench_data) : ws_(ioc.get_executor()), bench_data_(bench_data) {
+  ws_client(net::io_context& ioc, ssl::context* ctx, BenchData* bench_data)
+      : ws_(make_stream(ioc, ctx)), bench_data_(bench_data) {
     // Exchanges stream TEXT frames; use the same opcode in every client.
     ws_.text(true);
   }
@@ -54,6 +74,21 @@ class ws_client {
   void on_connect(beast::error_code ec) {
     if (ec) {
       return fail(ec, "connect");
+    }
+
+    if constexpr (Secure) {
+      // SNI, as a real exchange endpoint would need.
+      SSL_set_tlsext_host_name(ws_.next_layer().native_handle(), bench_data_->host.c_str());
+      ws_.next_layer().async_handshake(ssl::stream_base::client,
+                                       beast::bind_front_handler(&ws_client::on_ssl_handshake, this));
+    } else {
+      on_ssl_handshake({});
+    }
+  }
+
+  void on_ssl_handshake(beast::error_code ec) {
+    if (ec) {
+      return fail(ec, "ssl_handshake");
     }
 
     beast::get_lowest_layer(ws_).expires_never();
@@ -159,11 +194,22 @@ void run(const CmdOpt& cmd) {
     bench_data.latency = &latency.emplace("beast", cmd);
   }
 
-  std::vector<ws_client> clients;
-  clients.reserve(cmd.connections);
-  for (int i = 0; i < cmd.connections; ++i) {
-    auto& client = clients.emplace_back(ioc, &bench_data);
-    client.run();
+  // The benchmark server uses a throwaway self-signed certificate: don't verify it.
+  ssl::context ssl_ctx(ssl::context::tls_client);
+  ssl_ctx.set_verify_mode(ssl::verify_none);
+
+  std::vector<ws_client<false>> plain_clients;
+  std::vector<ws_client<true>> secure_clients;
+  auto start = [&](auto& clients) {
+    clients.reserve(cmd.connections);
+    for (std::size_t i = 0; i < cmd.connections; ++i) {
+      clients.emplace_back(ioc, &ssl_ctx, &bench_data).run();
+    }
+  };
+  if (cmd.secure) {
+    start(secure_clients);
+  } else {
+    start(plain_clients);
   }
 
   std::cout << "Running benchmark now...\n";

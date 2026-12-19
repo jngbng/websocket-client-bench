@@ -108,12 +108,10 @@ void run(const CmdOpt& cmd) {
 
   // wspp has no event loop: client.poll() checks its socket without blocking.
   // Without --busy-poll, first sleep in poll(2) on every socket so wspp waits for
-  // events like the other clients do. TLS may hold decrypted bytes the socket
-  // no longer shows, so wss always spins.
-  const bool sleep_in_poll = !cmd.busy_poll && !cmd.secure;
-  if (!cmd.busy_poll && cmd.secure) {
-    std::cerr << "wspp: wss always busy-polls\n";
-  }
+  // events like the other clients do. This holds for wss too: wspp reads TLS
+  // only when the socket is readable, and OpenSSL (no read-ahead) pulls one
+  // record per SSL_read, so unread records stay in the kernel and poll sees them.
+  const bool sleep_in_poll = !cmd.busy_poll;
   std::vector<pollfd> pfds(clients.size());
 
   while (true) {

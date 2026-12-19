@@ -135,10 +135,22 @@ $ python3 scripts/summarize.py results/<시각> --runs   # 실행별 행도 함�
 | --- | --- | --- |
 | beast, beast_coro | `io_context::run()` | `io_context::poll()` 반복 |
 | lws | `lws_service(ctx, 0)` (이벤트까지 대기) | `lws_service(ctx, -1)` (대기 없음) |
-| wspp | 모든 소켓에 `poll(2)`로 대기 후 처리 (ws만, wss는 항상 spin) | `client.poll()` 반복 |
+| wspp | 모든 소켓에 `poll(2)`로 대기 후 처리 | `client.poll()` 반복 |
 | libhv | `EventLoop::run()` | 지원 안 함 (대기 시간을 바꿀 수 없음) |
 
 이전 버전의 wspp는 항상 busy-poll이었다. 지금은 기본이 다른 클라이언트와 같은 sleep 모드다.
+
+### wss (TLS)
+
+실제 거래소는 wss로 접속하므로 TLS 복호화 비용과 라이브러리의 TLS 처리 방식도 지연에 들어간다. `push_server --secure`는 시작할 때 자체 서명 인증서(P-256, CN=localhost, 1일)를 만들어 wss로 받고, 협상된 TLS 버전과 cipher를 로그에 남긴다. 클라이언트에도 `--secure`를 주면 wss로 접속한다. 벤치용이라 클라이언트는 인증서를 검증하지 않는다.
+
+```
+$ taskset -c 2 ./build/push_server/push_server --secure --connections 1
+$ taskset -c 4 ./build/boost_beast/beast_client --mode push --secure --connections 1
+$ TRANSPORTS="ws wss" ./scripts/run_push.sh   # ws와 wss를 같이 돌린다
+```
+
+wss 실행은 `<클라이언트>-wss-<모드>-r<n>`으로 저장되어 `summarize.py` 표에 `beast-wss`처럼 별도 행으로 나온다. libhv는 CPM으로 받을 때 `WITH_OPENSSL`을 켜서 빌드한다(이 옵션을 바꾼 뒤에는 build 폴더를 새로 만드는 것이 안전하다).
 
 ### 코어 격리
 

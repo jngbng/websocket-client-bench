@@ -6,6 +6,7 @@
 #   RATE=50000 PAYLOAD=1024 REPEAT=5 ./scripts/run_push.sh
 #   CLIENTS="beast lws" BURST=10 ./scripts/run_push.sh
 #   POLL_MODES=busy ./scripts/run_push.sh      # only --busy-poll runs
+#   TRANSPORTS="ws wss" ./scripts/run_push.sh  # also over TLS (runs tagged <client>-wss)
 #
 # Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
 # and summary.txt with the "total" line of every run.
@@ -27,6 +28,8 @@ CLIENTS=${CLIENTS:-"beast beast_coro wspp lws libhv"}
 PERF=${PERF:-0}  # 1: wrap clients in `perf stat`
 # sleep: wait in epoll/poll (default event loop), busy: --busy-poll
 POLL_MODES=${POLL_MODES:-"sleep busy"}
+# ws: plain TCP, wss: TLS (--secure, self-signed certificate made by push_server)
+TRANSPORTS=${TRANSPORTS:-ws}
 
 declare -A BIN=(
   [beast]=boost_beast/beast_client
@@ -48,7 +51,7 @@ mkdir -p "$OUT"
   echo "governor: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
   echo "boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo n/a)"
   echo "load: $(cat /proc/loadavg)"
-  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS"
   echo
   lscpu -e 2>/dev/null || true
 } >"$OUT/env.txt"
@@ -61,21 +64,28 @@ trap cleanup EXIT
 
 for rep in $(seq 1 "$REPEAT"); do
   for name in $CLIENTS; do
+  for transport in $TRANSPORTS; do
   for poll_mode in $POLL_MODES; do
     bin=$BUILD_DIR/${BIN[$name]}
-    tag=$name-$poll_mode-r$rep
-    extra=()
+    tls=()
+    label=$name
+    if [[ $transport == wss ]]; then
+      tls=(--secure)
+      label=$name-wss  # summarize.py shows it as its own client row
+    fi
+    tag=$label-$poll_mode-r$rep
+    extra=("${tls[@]}")
     if [[ $poll_mode == busy ]]; then
       if [[ $name == libhv ]]; then
         echo "== $tag skipped (libhv has no busy-poll mode)"
         continue
       fi
-      extra=(--busy-poll)
+      extra+=(--busy-poll)
     fi
     echo "== $tag"
 
     taskset -c "$SERVER_CPU" "$BUILD_DIR/push_server/push_server" \
-      --port "$PORT" --connections "$CONNECTIONS" --rate "$RATE" --payload "$PAYLOAD" --burst "$BURST" \
+      --port "$PORT" --connections "$CONNECTIONS" --rate "$RATE" --payload "$PAYLOAD" --burst "$BURST" "${tls[@]}" \
       >"$OUT/$tag.server.log" 2>&1 &
     SERVER_PID=$!
     sleep 0.3
@@ -105,9 +115,10 @@ for rep in $(seq 1 "$REPEAT"); do
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
 
-    grep -h "total" "$OUT/$tag.log" | sed "s/^/$mark[$poll_mode] /" | tee -a "$OUT/summary.txt" ||
-      echo "${mark}[$poll_mode] [$name] no summary, see $OUT/$tag.log" | tee -a "$OUT/summary.txt"
+    grep -h "total" "$OUT/$tag.log" | sed "s/^/$mark[$transport $poll_mode] /" | tee -a "$OUT/summary.txt" ||
+      echo "${mark}[$transport $poll_mode] [$name] no summary, see $OUT/$tag.log" | tee -a "$OUT/summary.txt"
     grep -h "late ticks" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
+  done
   done
   done
 done

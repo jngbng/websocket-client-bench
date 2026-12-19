@@ -24,6 +24,7 @@
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -161,6 +162,9 @@ void handshake(Conn& c, const CmdOpt& opt, SSL_CTX* ssl_ctx) {
     c.ssl = SSL_new(ssl_ctx);
     SSL_set_fd(c.ssl, c.fd);
     SSL_set_tlsext_host_name(c.ssl, opt.host.c_str());
+    // One read() can bring several records instead of two read()s (header, body)
+    // per record. drain() reads until WANT_READ, so nothing is left behind.
+    SSL_set_read_ahead(c.ssl, 1);
     if (SSL_connect(c.ssl) != 1) {
       die("SSL_connect");
     }
@@ -346,6 +350,8 @@ int run(const CmdOpt& opt) {
     std::fprintf(stderr, "rawws: --deflate is not supported\n");
     return EXIT_FAILURE;
   }
+
+  ::signal(SIGPIPE, SIG_IGN);  // SSL_write() uses write(): a closed peer must not kill us
 
   SSL_CTX* ssl_ctx = nullptr;
   if (opt.secure) {

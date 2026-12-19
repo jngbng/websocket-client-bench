@@ -82,6 +82,13 @@ std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]) {
       .implicit_value(true)
       .store_into(ret.busy_poll);
 
+  std::string ack;
+  program.add_argument("--tcp-ack")
+      .help("[push] TCP ACK timing: default (kernel decides), quick (every message), delayed (as few as possible)")
+      .default_value<std::string>("default")
+      .choices("default", "quick", "delayed")
+      .store_into(ack);
+
   try {
     program.parse_args(argc, argv);
   } catch (const std::exception& err) {
@@ -91,6 +98,7 @@ std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]) {
   }
 
   ret.mode = mode == "push" ? BenchMode::push : BenchMode::echo;
+  ret.ack = ack == "quick" ? AckMode::quick : ack == "delayed" ? AckMode::delayed : AckMode::kernel;
 
   return ret;
 }

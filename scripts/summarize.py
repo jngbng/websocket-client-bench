@@ -20,18 +20,22 @@ from pathlib import Path
 RUN_RE = re.compile(r"^(?P<client>.+)-(?P<mode>sleep|busy)-r(?P<rep>\d+)\.log$")
 TOTAL_RE = re.compile(r"\] total (?P<fields>.*)$")
 FIELD_RE = re.compile(r"(\S+?)=([\d.]+)(?:us)?")
+ACKS_RE = re.compile(r"acks_per_seg=([\d.]+)")
 LATE_RE = re.compile(r"ticks (\d+), late ticks (\d+)")
 
 PCTS = ["p50", "p90", "p99", "p99.9", "p99.99", "max"]
 
 
 def parse_run(log: Path):
-    run = {"failed": False, "late": None, "ticks": None}
+    run = {"failed": False, "late": None, "ticks": None, "acks": None}
     text = log.read_text(errors="replace")
     total = None
     for line in text.splitlines():
         if "ERROR" in line:
             run["failed"] = True
+        m = ACKS_RE.search(line)
+        if m:
+            run["acks"] = float(m.group(1))
         m = TOTAL_RE.search(line)
         if m:
             total = dict(FIELD_RE.findall(m.group("fields")))
@@ -53,6 +57,10 @@ def fmt(v):
     if v is None:
         return "-"
     return f"{v:,.1f}" if v < 1000 else f"{v:,.0f}"
+
+
+def fmt_acks(vals):
+    return f"{statistics.median(vals):.2f}" if vals else "-"
 
 
 def main():
@@ -83,8 +91,8 @@ def main():
 
     print("Latency in µs: median over successful runs (max column: worst run).")
     print()
-    print("| client | mode | runs ok/total | " + " | ".join(PCTS) + " | late ticks (runs) |")
-    print("|---|---|---|" + "---:|" * len(PCTS) + "---|")
+    print("| client | mode | runs ok/total | " + " | ".join(PCTS) + " | ACKs/seg | late ticks (runs) |")
+    print("|---|---|---|" + "---:|" * len(PCTS) + "---:|---|")
     for (client, mode), rs in sorted(runs.items()):
         ok = [r for r in rs if not r["failed"]]
         cells = []
@@ -99,18 +107,20 @@ def main():
         lates = [r["late"] for r in rs if r["late"] is not None]
         late_runs = sum(1 for v in lates if v > 0)
         late = f"{sum(lates)} ({late_runs})" if lates else "-"
-        print(f"| {client} | {mode} | {len(ok)}/{len(rs)} | " + " | ".join(cells) + f" | {late} |")
+        acks = fmt_acks([r["acks"] for r in ok if r["acks"] is not None])
+        print(f"| {client} | {mode} | {len(ok)}/{len(rs)} | " + " | ".join(cells) + f" | {acks} | {late} |")
 
     if args.runs:
         print()
-        print("| client | mode | rep | status | " + " | ".join(PCTS) + " | late ticks |")
-        print("|---|---|---:|---|" + "---:|" * len(PCTS) + "---:|")
+        print("| client | mode | rep | status | " + " | ".join(PCTS) + " | ACKs/seg | late ticks |")
+        print("|---|---|---:|---|" + "---:|" * len(PCTS) + "---:|---:|")
         for (client, mode), rs in sorted(runs.items()):
             for r in sorted(rs, key=lambda r: r["rep"]):
                 status = "FAILED" if r["failed"] else "ok"
                 cells = [fmt(r.get(p)) for p in PCTS]
+                acks = fmt_acks([r["acks"]] if r["acks"] is not None else [])
                 late = "-" if r["late"] is None else str(r["late"])
-                print(f"| {client} | {mode} | {r['rep']} | {status} | " + " | ".join(cells) + f" | {late} |")
+                print(f"| {client} | {mode} | {r['rep']} | {status} | " + " | ".join(cells) + f" | {acks} | {late} |")
 
 
 if __name__ == "__main__":

@@ -86,6 +86,7 @@ net::awaitable<void> run_client(BenchData* bench_data, ssl::context& ssl_ctx) {
       co_await ws.async_read(buffer);
       auto data = buffer.data();
       bench_data->latency->on_message(std::string_view(static_cast<const char*>(data.data()), data.size()));
+      bench_data->latency->after_message(beast::get_lowest_layer(ws).socket().native_handle());
       buffer.consume(buffer.size());
     }
   }

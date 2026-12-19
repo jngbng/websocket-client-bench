@@ -52,6 +52,7 @@ int init_client(Client& client, BenchData& config) {
   client.on_message([&](wspp::message_view msg) {
     if (config.latency) {
       config.latency->on_message(msg.text());
+      config.latency->after_message(client.impl.transport.handle());
       return;
     }
     ++config.responses;

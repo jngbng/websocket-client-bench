@@ -138,6 +138,7 @@ class ws_client {
     if (bench_data_->latency) {
       auto data = buffer_.data();
       bench_data_->latency->on_message(std::string_view(static_cast<const char*>(data.data()), data.size()));
+      bench_data_->latency->after_message(beast::get_lowest_layer(ws_).socket().native_handle());
     }
 
     ++bench_data_->responses;

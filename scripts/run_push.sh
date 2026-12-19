@@ -7,6 +7,7 @@
 #   CLIENTS="beast lws" BURST=10 ./scripts/run_push.sh
 #   POLL_MODES=busy ./scripts/run_push.sh      # only --busy-poll runs
 #   TRANSPORTS="ws wss" ./scripts/run_push.sh  # also over TLS (runs tagged <client>-wss)
+#   ACK_MODES="quick delayed" ./scripts/run_push.sh  # same ACK timing for every client (--tcp-ack)
 #
 # Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
 # and summary.txt with the "total" line of every run.
@@ -30,6 +31,8 @@ PERF=${PERF:-0}  # 1: wrap clients in `perf stat`
 POLL_MODES=${POLL_MODES:-"sleep busy"}
 # ws: plain TCP, wss: TLS (--secure, self-signed certificate made by push_server)
 TRANSPORTS=${TRANSPORTS:-ws}
+# default: kernel decides when to ACK, quick / delayed: --tcp-ack (runs tagged <client>-quick etc.)
+ACK_MODES=${ACK_MODES:-default}
 
 declare -A BIN=(
   [beast]=boost_beast/beast_client
@@ -53,7 +56,7 @@ mkdir -p "$OUT"
   echo "load: $(cat /proc/loadavg)"
   # Its periodic cleanup scans the whole table and stalls a core for ~3 ms (README).
   echo "nf_conntrack_buckets: $(cat /proc/sys/net/netfilter/nf_conntrack_buckets 2>/dev/null || echo n/a)"
-  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES"
   echo
   lscpu -e 2>/dev/null || true
 } >"$OUT/env.txt"
@@ -67,6 +70,7 @@ trap cleanup EXIT
 for rep in $(seq 1 "$REPEAT"); do
   for name in $CLIENTS; do
   for transport in $TRANSPORTS; do
+  for ack in $ACK_MODES; do
   for poll_mode in $POLL_MODES; do
     bin=$BUILD_DIR/${BIN[$name]}
     tls=()
@@ -75,8 +79,11 @@ for rep in $(seq 1 "$REPEAT"); do
       tls=(--secure)
       label=$name-wss  # summarize.py shows it as its own client row
     fi
+    if [[ $ack != default ]]; then
+      label=$label-$ack
+    fi
     tag=$label-$poll_mode-r$rep
-    extra=("${tls[@]}")
+    extra=("${tls[@]}" --tcp-ack "$ack")
     if [[ $poll_mode == busy ]]; then
       if [[ $name == libhv ]]; then
         echo "== $tag skipped (libhv has no busy-poll mode)"
@@ -120,9 +127,10 @@ for rep in $(seq 1 "$REPEAT"); do
     SERVER_PID=
     cat /proc/interrupts /proc/softirqs >"$OUT/$tag.irq.after" 2>/dev/null || true
 
-    grep -h "total" "$OUT/$tag.log" | sed "s/^/$mark[$transport $poll_mode] /" | tee -a "$OUT/summary.txt" ||
-      echo "${mark}[$transport $poll_mode] [$name] no summary, see $OUT/$tag.log" | tee -a "$OUT/summary.txt"
+    grep -h "total" "$OUT/$tag.log" | sed "s/^/$mark[$transport $ack $poll_mode] /" | tee -a "$OUT/summary.txt" ||
+      echo "${mark}[$transport $ack $poll_mode] [$name] no summary, see $OUT/$tag.log" | tee -a "$OUT/summary.txt"
     grep -h "late ticks\|stalls >=\|stall at" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
+  done
   done
   done
   done

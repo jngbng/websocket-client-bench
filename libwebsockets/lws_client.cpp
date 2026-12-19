@@ -163,6 +163,7 @@ static int callback_client(struct lws* wsi, enum lws_callback_reasons reason, vo
         if (lws_is_final_fragment(wsi) && lws_remaining_packet_payload(wsi) == 0) {
           pss->in_message = false;
           vhd->latency->record(pss->sent_ns, pss->message_bytes, bench::now_ns());
+          vhd->latency->after_message(lws_get_socket_fd(wsi));
         }
         break;
       }

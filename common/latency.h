@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "common/cmd.h"
 
@@ -55,11 +56,26 @@ class LatencyRecorder {
   // `sent_ns` == 0 counts as malformed.
   void record(std::uint64_t sent_ns, std::size_t payload_bytes, std::uint64_t recv_ns);
 
+  // Call after on_message() / record() with the connection's socket: applies
+  // --tcp-ack, so that every library is measured under the same ACK policy. Runs
+  // after the latency is taken, so its own cost is not in the result.
+  void after_message(int fd) {
+    if (fd != last_fd_) [[unlikely]] {
+      remember(fd);
+    }
+    if (opt_.ack != AckMode::kernel) {
+      set_quickack(fd, opt_.ack == AckMode::quick);
+    }
+  }
+
   // Call when the connection or event loop ends before --duration is reached:
   // prints `why`, the partial result if any, and exits with code 2.
   [[noreturn]] void abort_run(const char* why);
 
  private:
+  static void set_quickack(int fd, bool on);
+  void remember(int fd);
+  void print_acks() const;
   void report_interval(std::uint64_t now);
   [[noreturn]] void finish(int exit_code = 0);
   void watchdog();
@@ -76,6 +92,8 @@ class LatencyRecorder {
   std::uint64_t interval_bytes_ = 0;
   std::uint64_t malformed_ = 0;
   std::uint64_t negative_ = 0;
+  int last_fd_ = -1;
+  std::vector<int> fds_;  // sockets seen by after_message(), for the ACK count
 
   // A lost connection must not hang the run: the watchdog thread ends the
   // process if no message arrives for a while (libraries may reconnect forever).

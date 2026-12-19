@@ -24,7 +24,9 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -35,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -58,6 +61,7 @@ struct Options {
   unsigned int burst;  // messages sent back to back per tick
   unsigned int duration;  // seconds, 0 = forever
   bool secure;  // wss
+  unsigned int stall_us;  // report send-loop gaps at least this long, 0 = off
 };
 
 bool parse(int argc, const char* const argv[], Options& opt) {
@@ -96,6 +100,11 @@ bool parse(int argc, const char* const argv[], Options& opt) {
       .default_value(false)
       .implicit_value(true)
       .store_into(opt.secure);
+  program.add_argument("--stall-us")
+      .help("Report send-loop gaps of at least this many µs at exit, 0 = off")
+      .default_value(500u)
+      .scan<'u', unsigned int>()
+      .store_into(opt.stall_us);
   try {
     program.parse_args(argc, argv);
   } catch (const std::exception& err) {
@@ -108,6 +117,90 @@ bool parse(int argc, const char* const argv[], Options& opt) {
   }
   return true;
 }
+
+// Finds where the send loop lost the CPU. Every time the loop reads the clock
+// it compares with the previous reading; a gap of at least --stall-us is
+// recorded with the context switches and page faults since the last ~1 ms
+// snapshot. Involuntary switches mean another task ran on this core; none at
+// all points at interrupts, SMIs or the CPU itself (frequency/idle states).
+class StallTracer {
+ public:
+  explicit StallTracer(std::uint64_t threshold_ns) : threshold_ns_(threshold_ns) {
+    stalls_.reserve(kMax);  // no allocation in the send loop
+  }
+
+  // Call about once a millisecond, outside the hot path.
+  void snapshot() {
+    if (threshold_ns_ != 0) {
+      ::getrusage(RUSAGE_THREAD, &snap_);
+    }
+  }
+
+  // `what` names the work done since the previous call.
+  void observe(std::uint64_t now, const char* what) {
+    if (threshold_ns_ != 0 && last_ns_ != 0 && now - last_ns_ >= threshold_ns_) {
+      record(now, what);
+    }
+    last_ns_ = now;
+  }
+
+  void report(std::uint64_t start_ns) const {
+    if (threshold_ns_ == 0) {
+      return;
+    }
+    std::printf("push_server: stalls >= %lu us: %zu%s\n", static_cast<unsigned long>(threshold_ns_ / 1000), count_,
+                count_ > kMax ? " (first ones listed)" : "");
+    for (const auto& st : stalls_) {
+      char clock[32];
+      std::tm tm{};
+      ::localtime_r(&st.wall.tv_sec, &tm);
+      std::strftime(clock, sizeof(clock), "%H:%M:%S", &tm);
+      std::printf(
+          "push_server: stall at %s.%06ld (t=%+.3fs) %lu us during %s, cpu %d, "
+          "ctx switches invol %ld vol %ld, faults minor %ld major %ld\n",
+          clock, st.wall.tv_nsec / 1000, (static_cast<double>(st.at_ns) - static_cast<double>(start_ns)) / 1e9,
+          static_cast<unsigned long>(st.gap_ns / 1000), st.what, st.cpu, st.nivcsw, st.nvcsw, st.minflt, st.majflt);
+    }
+  }
+
+ private:
+  struct Stall {
+    std::uint64_t at_ns;  // when the gap started
+    std::uint64_t gap_ns;
+    const char* what;
+    timespec wall;  // CLOCK_REALTIME at detection, to match with dmesg/journal
+    int cpu;
+    long nivcsw, nvcsw, minflt, majflt;  // since the last snapshot
+  };
+  static constexpr std::size_t kMax = 64;
+
+  void record(std::uint64_t now, const char* what) {
+    ++count_;
+    if (stalls_.size() >= kMax) {
+      return;
+    }
+    rusage ru{};
+    ::getrusage(RUSAGE_THREAD, &ru);
+    Stall st{.at_ns = last_ns_,
+             .gap_ns = now - last_ns_,
+             .what = what,
+             .wall = {},
+             .cpu = ::sched_getcpu(),
+             .nivcsw = ru.ru_nivcsw - snap_.ru_nivcsw,
+             .nvcsw = ru.ru_nvcsw - snap_.ru_nvcsw,
+             .minflt = ru.ru_minflt - snap_.ru_minflt,
+             .majflt = ru.ru_majflt - snap_.ru_majflt};
+    ::clock_gettime(CLOCK_REALTIME, &st.wall);
+    stalls_.push_back(st);
+    snap_ = ru;
+  }
+
+  std::uint64_t threshold_ns_;
+  std::uint64_t last_ns_ = 0;
+  rusage snap_{};
+  std::vector<Stall> stalls_;
+  std::size_t count_ = 0;
+};
 
 // One accepted client: plain TCP, or TLS when `ssl` is set.
 struct Conn {
@@ -482,8 +575,10 @@ int main(int argc, const char* const argv[]) {
     close_conn(clients[i]);
     clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
   };
+  StallTracer stalls(std::uint64_t{opt.stall_us} * 1000);
   auto service_all = [&](std::uint64_t now) {
     next_service_ns = now + kServiceEveryNs;
+    stalls.snapshot();
     for (std::size_t i = 0; i < clients.size();) {
       if (!service_client(clients[i])) {
         drop(i, "closed");
@@ -501,16 +596,22 @@ int main(int argc, const char* const argv[]) {
       break;
     }
     std::uint64_t now = bench::now_ns();
+    stalls.observe(now, "send");
     if (now > scheduled + period_ns) {
       ++late_ticks;
     }
     if (now >= next_service_ns) {
       service_all(now);
+      now = bench::now_ns();
+      stalls.observe(now, "service");
     }
     while (now < scheduled && !g_stop) {
       now = bench::now_ns();
+      stalls.observe(now, "wait");
       if (now >= next_service_ns) {
         service_all(now);
+        now = bench::now_ns();
+        stalls.observe(now, "service");
       }
     }
     // A signal cuts the wait short: don't send a frame stamped in the future.
@@ -536,6 +637,7 @@ int main(int argc, const char* const argv[]) {
 
   std::printf("push_server: done, ticks %lu, late ticks %lu\n", static_cast<unsigned long>(ticks_sent),
               static_cast<unsigned long>(late_ticks));
+  stalls.report(start_ns);
   for (auto& c : clients) {
     close_conn(c);
   }

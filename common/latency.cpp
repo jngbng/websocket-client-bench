@@ -1,0 +1,152 @@
+#include "common/latency.h"
+
+#include <hdr/hdr_histogram.h>
+#include <time.h>
+
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
+
+namespace bench {
+
+namespace {
+
+// Track 1 ns .. 10 s with 3 significant digits.
+constexpr std::int64_t kLowest = 1;
+constexpr std::int64_t kHighest = 10'000'000'000;
+constexpr int kSigFigs = 3;
+
+constexpr std::uint64_t kNsPerSec = 1'000'000'000ull;
+
+hdr_histogram* make_hist() {
+  hdr_histogram* h = nullptr;
+  if (hdr_init(kLowest, kHighest, kSigFigs, &h) != 0) {
+    std::fprintf(stderr, "hdr_init failed\n");
+    std::exit(EXIT_FAILURE);
+  }
+  return h;
+}
+
+double us(std::int64_t ns) {
+  return static_cast<double>(ns) / 1000.0;
+}
+
+void print_percentiles(const char* tag, const std::string& name, const hdr_histogram* h) {
+  std::printf("[%s] %s n=%" PRId64 " p50=%.2fus p90=%.2fus p99=%.2fus p99.9=%.2fus p99.99=%.2fus max=%.2fus\n",
+              name.c_str(), tag, h->total_count, us(hdr_value_at_percentile(h, 50.0)),
+              us(hdr_value_at_percentile(h, 90.0)), us(hdr_value_at_percentile(h, 99.0)),
+              us(hdr_value_at_percentile(h, 99.9)), us(hdr_value_at_percentile(h, 99.99)), us(hdr_max(h)));
+}
+
+}  // namespace
+
+std::uint64_t now_ns() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::uint64_t>(ts.tv_sec) * kNsPerSec + static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+void encode_timestamp(char* out, std::uint64_t ns) {
+  for (std::size_t i = kTimestampDigits; i > 0; --i) {
+    out[i - 1] = static_cast<char>('0' + ns % 10);
+    ns /= 10;
+  }
+}
+
+std::uint64_t decode_timestamp(std::string_view payload) {
+  if (payload.size() < kTimestampDigits) {
+    return 0;
+  }
+  std::uint64_t ns = 0;
+  for (std::size_t i = 0; i < kTimestampDigits; ++i) {
+    const char c = payload[i];
+    if (c < '0' || c > '9') {
+      return 0;
+    }
+    ns = ns * 10 + static_cast<std::uint64_t>(c - '0');
+  }
+  return ns;
+}
+
+LatencyRecorder::LatencyRecorder(std::string name, const CmdOpt& opt)
+    : name_(std::move(name)), opt_(opt), interval_hist_(make_hist()), total_hist_(make_hist()) {
+}
+
+LatencyRecorder::~LatencyRecorder() {
+  hdr_close(interval_hist_);
+  hdr_close(total_hist_);
+}
+
+void LatencyRecorder::record(std::uint64_t sent_ns, std::size_t payload_bytes, std::uint64_t recv_ns) {
+  if (first_ns_ == 0) [[unlikely]] {
+    first_ns_ = recv_ns;
+    measure_from_ns_ = recv_ns + opt_.warmup * kNsPerSec;
+    next_report_ns_ = measure_from_ns_ + opt_.interval * kNsPerSec;
+    end_ns_ = opt_.duration == 0 ? 0 : measure_from_ns_ + opt_.duration * kNsPerSec;
+    std::printf("[%s] first message; warming up %us, then measuring %us\n", name_.c_str(), opt_.warmup, opt_.duration);
+    std::fflush(stdout);
+  }
+
+  if (sent_ns == 0) [[unlikely]] {
+    ++malformed_;
+    return;
+  }
+
+  if (recv_ns < measure_from_ns_) {
+    return;
+  }
+
+  if (recv_ns < sent_ns) [[unlikely]] {
+    ++negative_;
+    return;
+  }
+
+  const auto latency = static_cast<std::int64_t>(recv_ns - sent_ns);
+  hdr_record_value(interval_hist_, latency);
+  hdr_record_value(total_hist_, latency);
+  ++interval_count_;
+  interval_bytes_ += payload_bytes;
+
+  if (recv_ns >= next_report_ns_) [[unlikely]] {
+    report_interval(recv_ns);
+  }
+  if (end_ns_ != 0 && recv_ns >= end_ns_) [[unlikely]] {
+    finish();
+  }
+}
+
+void LatencyRecorder::report_interval(std::uint64_t now) {
+  const double secs =
+      static_cast<double>(now - (next_report_ns_ - opt_.interval * kNsPerSec)) / static_cast<double>(kNsPerSec);
+  std::printf("[%s] Msg/sec: %.0f (%.0f KiB/sec)\n", name_.c_str(), static_cast<double>(interval_count_) / secs,
+              static_cast<double>(interval_bytes_) / 1024.0 / secs);
+  print_percentiles("interval", name_, interval_hist_);
+  std::fflush(stdout);
+  hdr_reset(interval_hist_);
+  interval_count_ = 0;
+  interval_bytes_ = 0;
+  next_report_ns_ = now + opt_.interval * kNsPerSec;
+}
+
+void LatencyRecorder::finish() {
+  print_percentiles("total", name_, total_hist_);
+  if (malformed_ != 0 || negative_ != 0) {
+    std::printf("[%s] malformed=%" PRIu64 " negative=%" PRIu64 "\n", name_.c_str(), malformed_, negative_);
+  }
+  if (!opt_.hgrm_path.empty()) {
+    if (FILE* f = std::fopen(opt_.hgrm_path.c_str(), "w")) {
+      // Output in microseconds so the file plots directly.
+      hdr_percentiles_print(total_hist_, f, 5, 1000.0, CLASSIC);
+      std::fclose(f);
+      std::printf("[%s] wrote %s\n", name_.c_str(), opt_.hgrm_path.c_str());
+    } else {
+      std::perror(opt_.hgrm_path.c_str());
+    }
+  }
+  std::fflush(stdout);
+  // Skip destructors: the libraries' event loops may still be running on other threads.
+  std::_Exit(EXIT_SUCCESS);
+}
+
+}  // namespace bench

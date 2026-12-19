@@ -3,6 +3,7 @@ uwebsockets/20.71.0
 openssl/3.6.2
 magic_enum/0.9.7
 argparse/3.2
+hdrhistogram-c/0.11.8
 
 # boost/beast
 boost/1.90.0

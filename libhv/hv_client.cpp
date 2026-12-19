@@ -4,8 +4,10 @@
 #include <locale.h>
 
 #include <deque>
+#include <optional>
 
 #include "common/cmd.h"
+#include "common/latency.h"
 
 namespace {
 
@@ -15,14 +17,21 @@ struct BenchData {
   int responses = 0;
   std::string_view url;
   std::string request_data;
+  bench::LatencyRecorder* latency = nullptr;  // set in push mode
 };
 
 int init_client(WebSocketClient& ws, BenchData& config) {
   ws.onopen = [&]() {
-    ws.send(config.request_data);
+    if (!config.latency) {
+      ws.send(config.request_data);
+    }
   };
 
   ws.onmessage = [&](const std::string& msg) {
+    if (config.latency) {
+      config.latency->on_message(msg);
+      return;
+    }
     ++config.responses;
     ws.send(config.request_data);
   };
@@ -52,16 +61,23 @@ int run(const CmdOpt& cmd) {
       .request_data = std::string(cmd.payload_size_bytes, 'a'),
   };
 
+  std::optional<bench::LatencyRecorder> latency;
+  if (cmd.mode == BenchMode::push) {
+    bench_data.latency = &latency.emplace("libhv", cmd);
+  }
+
   auto loop_thread = std::make_shared<EventLoopThread>();
   loop_thread->start();
 
-  loop_thread->loop()->setInterval(cmd.interval * 1000, [&](hv::TimerID timer_id) {
-    std::cout << "Msg/sec: " << static_cast<float>(bench_data.responses) / static_cast<float>(cmd.interval) << " ("
-              << bench_data.responses * bench_data.request_data.size() / (1024 * cmd.interval) << " KiB/sec)"
-              << "\n";
+  // In push mode the latency recorder prints its own report.
+  if (!bench_data.latency) {
+    loop_thread->loop()->setInterval(cmd.interval * 1000, [&](hv::TimerID timer_id) {
+      std::cout << "Msg/sec: " << static_cast<float>(bench_data.responses) / static_cast<float>(cmd.interval) << " ("
+                << bench_data.responses * bench_data.request_data.size() / (1024 * cmd.interval) << " KiB/sec)" << "\n";
 
-    bench_data.responses = 0;
-  });
+      bench_data.responses = 0;
+    });
+  }
 
   std::deque<WebSocketClient> clients;
   for (int i = 0; i < cmd.connections; ++i) {

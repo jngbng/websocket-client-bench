@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Receive-latency benchmark: push_server sends timestamped TEXT frames on a
+# fixed schedule, each client records receive latency in an HdrHistogram.
+#
+# Every setting is an environment variable, e.g.:
+#   RATE=50000 PAYLOAD=1024 REPEAT=5 ./scripts/run_push.sh
+#   CLIENTS="beast lws" BURST=10 ./scripts/run_push.sh
+#
+# Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
+# and summary.txt with the "total" line of every run.
+
+set -euo pipefail
+
+BUILD_DIR=${BUILD_DIR:-build}
+SERVER_CPU=${SERVER_CPU:-2}  # pick different physical cores (see lscpu -e)
+CLIENT_CPU=${CLIENT_CPU:-4}
+PORT=${PORT:-9002}
+CONNECTIONS=${CONNECTIONS:-1}
+RATE=${RATE:-10000}  # msg/s per connection
+PAYLOAD=${PAYLOAD:-512}
+BURST=${BURST:-1}
+WARMUP=${WARMUP:-2}
+DURATION=${DURATION:-30}
+REPEAT=${REPEAT:-3}
+CLIENTS=${CLIENTS:-"beast beast_coro wspp lws libhv"}
+PERF=${PERF:-0}  # 1: wrap clients in `perf stat`
+
+declare -A BIN=(
+  [beast]=boost_beast/beast_client
+  [beast_coro]=boost_beast/beast_coro_client
+  [wspp]=wspp/wspp_client
+  [lws]=libwebsockets/lws_client
+  [libhv]=libhv/hv_client
+)
+
+OUT=results/$(date +%Y%m%d-%H%M%S)
+mkdir -p "$OUT"
+
+{
+  echo "date: $(date -Is)"
+  echo "git: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "kernel: $(uname -r)"
+  echo "cmdline: $(cat /proc/cmdline)"
+  echo "compiler: $(${CXX:-g++} --version | head -1)"
+  echo "governor: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
+  echo "boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo n/a)"
+  echo "load: $(cat /proc/loadavg)"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT"
+  echo
+  lscpu -e 2>/dev/null || true
+} >"$OUT/env.txt"
+
+SERVER_PID=
+cleanup() {
+  if [[ -n $SERVER_PID ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+for rep in $(seq 1 "$REPEAT"); do
+  for name in $CLIENTS; do
+    bin=$BUILD_DIR/${BIN[$name]}
+    tag=$name-r$rep
+    echo "== $tag"
+
+    taskset -c "$SERVER_CPU" "$BUILD_DIR/push_server/push_server" \
+      --port "$PORT" --connections "$CONNECTIONS" --rate "$RATE" --payload "$PAYLOAD" --burst "$BURST" \
+      >"$OUT/$tag.server.log" 2>&1 &
+    SERVER_PID=$!
+    sleep 0.3
+
+    client=(taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"
+      --payload "$PAYLOAD" --warmup "$WARMUP" --duration "$DURATION" --hgrm "$OUT/$tag.hgrm")
+    if [[ $PERF == 1 ]]; then
+      client=(perf stat -e task-clock,cycles,instructions,cache-misses,context-switches -o "$OUT/$tag.perf" "${client[@]}")
+    fi
+    "${client[@]}" >"$OUT/$tag.log" 2>&1 || echo "  client exited with $?"
+
+    # The server stops by itself once the client disconnects; signal it only if it lingers.
+    # Either way it prints "done, ticks N, late ticks M" before exiting.
+    for _ in $(seq 1 20); do
+      kill -0 "$SERVER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=
+
+    grep -h "total" "$OUT/$tag.log" | tee -a "$OUT/summary.txt" || echo "  no summary, see $OUT/$tag.log"
+    grep -h "late ticks" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
+  done
+done
+
+echo
+echo "results: $OUT"

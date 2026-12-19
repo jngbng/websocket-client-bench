@@ -9,9 +9,11 @@
 #include <cstdlib>
 #include <iostream>
 #include <locale>
+#include <optional>
 #include <string>
 
 #include "common/cmd.h"
+#include "common/latency.h"
 
 namespace beast = boost::beast;  // from <boost/beast.hpp>
 namespace websocket = beast::websocket;  // from <boost/beast/websocket.hpp>
@@ -26,6 +28,7 @@ struct BenchData {
   std::string host;
   uint16_t port;
   std::string request_data;
+  bench::LatencyRecorder* latency = nullptr;  // set in push mode
 };
 
 // Start the asynchronous operation
@@ -54,6 +57,15 @@ net::awaitable<void> run_client(BenchData* bench_data) {
 
   // Exchanges stream TEXT frames; use the same opcode in every client.
   ws.text(true);
+
+  if (bench_data->latency) {
+    while (true) {
+      co_await ws.async_read(buffer);
+      auto data = buffer.data();
+      bench_data->latency->on_message(std::string_view(static_cast<const char*>(data.data()), data.size()));
+      buffer.consume(buffer.size());
+    }
+  }
 
   while (true) {
     co_await ws.async_write(net::buffer(bench_data->request_data));
@@ -90,6 +102,11 @@ void run(const CmdOpt& cmd) {
       .request_data = std::string(cmd.payload_size_bytes, 'a'),
   };
 
+  std::optional<bench::LatencyRecorder> latency;
+  if (cmd.mode == BenchMode::push) {
+    bench_data.latency = &latency.emplace("beast_coro", cmd);
+  }
+
   for (int i = 0; i < cmd.connections; ++i) {
     net::co_spawn(ioc, run_client(&bench_data), [](std::exception_ptr e) {
       if (e) {
@@ -101,22 +118,25 @@ void run(const CmdOpt& cmd) {
   std::cout << "Running benchmark now...\n";
 
   auto interval = net::chrono::seconds(cmd.interval);
-  net::co_spawn(
-      ioc,
-      run_interval(interval,
-                   [&]() {
-                     std::cout << "Msg/sec: "
-                               << static_cast<float>(bench_data.responses) / static_cast<float>(interval.count())
-                               << " (" << bench_data.response_bytes / (1024ul * interval.count()) << " KiB/sec)"
-                               << "\n";
-                     bench_data.responses = 0;
-                     bench_data.response_bytes = 0ul;
-                   }),
-      [](std::exception_ptr e) {
-        if (e) {
-          std::rethrow_exception(e);
-        }
-      });
+  // In push mode the latency recorder prints its own report.
+  if (cmd.mode == BenchMode::echo) {
+    net::co_spawn(ioc,
+                  run_interval(interval,
+                               [&]() {
+                                 std::cout
+                                     << "Msg/sec: "
+                                     << static_cast<float>(bench_data.responses) / static_cast<float>(interval.count())
+                                     << " (" << bench_data.response_bytes / (1024ul * interval.count()) << " KiB/sec)"
+                                     << "\n";
+                                 bench_data.responses = 0;
+                                 bench_data.response_bytes = 0ul;
+                               }),
+                  [](std::exception_ptr e) {
+                    if (e) {
+                      std::rethrow_exception(e);
+                    }
+                  });
+  }
 
   ioc.run();
 }

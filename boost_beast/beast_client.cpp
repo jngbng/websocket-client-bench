@@ -6,9 +6,11 @@
 #include <cstdlib>
 #include <iostream>
 #include <locale>
+#include <optional>
 #include <string>
 
 #include "common/cmd.h"
+#include "common/latency.h"
 
 namespace beast = boost::beast;  // from <boost/beast.hpp>
 namespace websocket = beast::websocket;  // from <boost/beast/websocket.hpp>
@@ -23,6 +25,7 @@ struct BenchData {
   std::string host;
   uint16_t port;
   std::string request_data;
+  bench::LatencyRecorder* latency = nullptr;  // set in push mode
 };
 
 class ws_client {
@@ -32,8 +35,7 @@ class ws_client {
 
  public:
   // Resolver and socket require an io_context
-  explicit ws_client(net::io_context& ioc, BenchData* bench_data)
-      : ws_(ioc.get_executor()), bench_data_(bench_data) {
+  explicit ws_client(net::io_context& ioc, BenchData* bench_data) : ws_(ioc.get_executor()), bench_data_(bench_data) {
     // Exchanges stream TEXT frames; use the same opcode in every client.
     ws_.text(true);
   }
@@ -68,7 +70,15 @@ class ws_client {
       return fail(ec, "handshake");
     }
 
-    start_send();
+    if (bench_data_->latency) {
+      start_read();
+    } else {
+      start_send();
+    }
+  }
+
+  void start_read() {
+    ws_.async_read(buffer_, beast::bind_front_handler(&ws_client::on_read, this));
   }
 
   void start_send() {
@@ -82,12 +92,17 @@ class ws_client {
       return fail(ec, "write");
     }
 
-    ws_.async_read(buffer_, beast::bind_front_handler(&ws_client::on_read, this));
+    start_read();
   }
 
   void on_read(beast::error_code ec, std::size_t bytes_transferred) {
     if (ec) {
       return fail(ec, "read");
+    }
+
+    if (bench_data_->latency) {
+      auto data = buffer_.data();
+      bench_data_->latency->on_message(std::string_view(static_cast<const char*>(data.data()), data.size()));
     }
 
     ++bench_data_->responses;
@@ -96,7 +111,11 @@ class ws_client {
     // async_read appends to the dynamic buffer; drop the message so the buffer is reused.
     buffer_.consume(buffer_.size());
 
-    start_send();
+    if (bench_data_->latency) {
+      start_read();
+    } else {
+      start_send();
+    }
   }
 
   void fail(beast::error_code ec, char const* what) {
@@ -135,6 +154,11 @@ void run(const CmdOpt& cmd) {
       .request_data = std::string(cmd.payload_size_bytes, 'a'),
   };
 
+  std::optional<bench::LatencyRecorder> latency;
+  if (cmd.mode == BenchMode::push) {
+    bench_data.latency = &latency.emplace("beast", cmd);
+  }
+
   std::vector<ws_client> clients;
   clients.reserve(cmd.connections);
   for (int i = 0; i < cmd.connections; ++i) {
@@ -146,13 +170,15 @@ void run(const CmdOpt& cmd) {
 
   auto interval = net::chrono::seconds(cmd.interval);
   auto timer = interval_timer(ioc, interval);
-  timer.run([&]() {
-    std::cout << "Msg/sec: " << static_cast<float>(bench_data.responses) / static_cast<float>(interval.count()) << " ("
-              << bench_data.response_bytes / (1024ul * interval.count()) << " KiB/sec)"
-              << "\n";
-    bench_data.responses = 0;
-    bench_data.response_bytes = 0ul;
-  });
+  // In push mode the latency recorder prints its own report.
+  if (cmd.mode == BenchMode::echo) {
+    timer.run([&]() {
+      std::cout << "Msg/sec: " << static_cast<float>(bench_data.responses) / static_cast<float>(interval.count())
+                << " (" << bench_data.response_bytes / (1024ul * interval.count()) << " KiB/sec)" << "\n";
+      bench_data.responses = 0;
+      bench_data.response_bytes = 0ul;
+    });
+  }
 
   ioc.run();
 }

@@ -2,9 +2,11 @@
 #include <iostream>
 #include <locale>
 #include <magic_enum/magic_enum.hpp>
+#include <optional>
 #include <string>
 
 #include "common/cmd.h"
+#include "common/latency.h"
 #include "wspp/wspp.h"
 
 template <>
@@ -34,6 +36,7 @@ struct BenchData {
   std::string_view url;
   // Sent as TEXT, like exchange streams and the other clients.
   std::string request_data;
+  bench::LatencyRecorder* latency = nullptr;  // set in push mode
 };
 
 template <typename Client>
@@ -45,6 +48,10 @@ int init_client(Client& client, BenchData& config) {
   }
 
   client.on_message([&](wspp::message_view msg) {
+    if (config.latency) {
+      config.latency->on_message(msg.text());
+      return;
+    }
     ++config.responses;
     client.send(std::string_view(config.request_data));
   });
@@ -60,7 +67,9 @@ int init_client(Client& client, BenchData& config) {
 
   client.on_open([&] {
     std::cout << "client opened\n";
-    client.send(std::string_view(config.request_data));
+    if (!config.latency) {
+      client.send(std::string_view(config.request_data));
+    }
   });
 
   return EXIT_SUCCESS;
@@ -78,6 +87,11 @@ void run(const CmdOpt& cmd) {
       .request_data = std::string(cmd.payload_size_bytes, 'a'),
   };
 
+  std::optional<bench::LatencyRecorder> latency;
+  if (cmd.mode == BenchMode::push) {
+    bench_data.latency = &latency.emplace("wspp", cmd);
+  }
+
   for (auto& client : clients) {
     init_client(client, bench_data);
   }
@@ -92,11 +106,11 @@ void run(const CmdOpt& cmd) {
       client.poll();
     }
     auto now = std::chrono::steady_clock::now();
-    if (now > timeout_at) [[unlikely]] {
+    // In push mode the latency recorder prints its own report.
+    if (!bench_data.latency && now > timeout_at) [[unlikely]] {
       std::cout << "Msg/sec: " << static_cast<float>(bench_data.responses) / static_cast<float>(interval.count())
                 << " (" << bench_data.responses * bench_data.request_data.size() / (1024 * interval.count())
-                << " KiB/sec)"
-                << "\n";
+                << " KiB/sec)" << "\n";
 
       bench_data.responses = 0;
       timeout_at = now + interval;

@@ -12,6 +12,8 @@
 //
 // Only what an exchange market-data stream needs is implemented: TEXT/BINARY
 // (also fragmented), ping -> pong, close. No extensions (permessage-deflate).
+// Protocol errors (RSV bits, masked or oversized frames, bad fragmentation) end
+// the run instead of being guessed around.
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -46,6 +48,7 @@ namespace {
 
 constexpr std::size_t kInitialBuffer = 1 << 20;  // grows only for frames larger than this
 constexpr std::size_t kMinReadRoom = 64 * 1024;  // compact the buffer when less is free
+constexpr std::uint64_t kMaxMessage = 64ull << 20;  // a larger frame or message ends the run
 
 enum : std::uint8_t {
   kOpContinuation = 0x0,
@@ -111,13 +114,18 @@ void write_all(Conn& c, const char* data, std::size_t len) {
   }
 }
 
-// Client frames must be masked; a zero key is valid and leaves the payload as is.
+// Control frames only (payload <= 125 bytes). Client frames are masked with a
+// random key, as RFC 6455 requires.
 void send_frame(Conn& c, std::uint8_t opcode, std::string_view payload) {
+  unsigned char key[4];
+  RAND_bytes(key, sizeof(key));
   std::string frame;
   frame.push_back(static_cast<char>(0x80 | opcode));
-  frame.push_back(static_cast<char>(0x80 | payload.size()));  // control frames: <= 125 bytes
-  frame.append(4, '\0');
-  frame.append(payload);
+  frame.push_back(static_cast<char>(0x80 | payload.size()));
+  frame.append(reinterpret_cast<const char*>(key), sizeof(key));
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    frame.push_back(static_cast<char>(payload[i] ^ static_cast<char>(key[i & 3])));
+  }
   write_all(c, frame.data(), frame.size());
 }
 
@@ -264,7 +272,12 @@ class Client {
       }
       const bool fin = (p[0] & 0x80) != 0;
       const std::uint8_t opcode = p[0] & 0x0F;
-      const bool masked = (p[1] & 0x80) != 0;
+      if ((p[0] & 0x70) != 0) {
+        latency_.abort_run("protocol error: RSV bit set (no extension was negotiated)");
+      }
+      if ((p[1] & 0x80) != 0) {
+        latency_.abort_run("protocol error: masked frame from server");
+      }
       std::uint64_t len = p[1] & 0x7F;
       std::size_t header = 2;
       if (len == 126) {
@@ -283,20 +296,16 @@ class Client {
           len = (len << 8) | p[i];
         }
       }
-      const std::size_t mask_at = header;
-      if (masked) {
-        header += 4;  // servers should not mask, but tolerate it
+      if (len > kMaxMessage) {
+        latency_.abort_run("protocol error: frame too large");
+      }
+      if ((opcode & 0x8) != 0 && (len > 125 || !fin)) {
+        latency_.abort_run("protocol error: control frame too long or fragmented");
       }
       if (avail < header || avail - header < len) {
         break;  // incomplete: wait for more bytes
       }
-      char* payload = c.buf.data() + c.rpos + header;
-      if (masked) {
-        for (std::uint64_t i = 0; i < len; ++i) {
-          payload[i] ^= static_cast<char>(p[mask_at + (i & 3)]);
-        }
-      }
-      const std::string_view data(payload, len);
+      const std::string_view data(c.buf.data() + c.rpos + header, len);
       c.rpos += header + len;
       on_frame(c, fin, opcode, data);
     }
@@ -309,6 +318,9 @@ class Client {
     switch (opcode) {
       case kOpText:
       case kOpBinary:
+        if (c.fragment_opcode != 0) {
+          latency_.abort_run("protocol error: new message inside a fragmented one");
+        }
         if (fin) {
           latency_.on_message(data);
           latency_.after_message(c.fd);
@@ -318,11 +330,18 @@ class Client {
         }
         return;
       case kOpContinuation:
+        if (c.fragment_opcode == 0) {
+          latency_.abort_run("protocol error: continuation without a first fragment");
+        }
+        if (c.fragments.size() + data.size() > kMaxMessage) {
+          latency_.abort_run("protocol error: message too large");
+        }
         c.fragments.append(data);
         if (fin) {
           latency_.on_message(c.fragments);
           latency_.after_message(c.fd);
           c.fragments.clear();
+          c.fragment_opcode = 0;
         }
         return;
       case kOpPing:

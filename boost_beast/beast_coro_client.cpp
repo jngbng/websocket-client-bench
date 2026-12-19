@@ -138,7 +138,14 @@ void run(const CmdOpt& cmd) {
                   });
   }
 
-  ioc.run();
+  if (cmd.busy_poll) {
+    // Never sleep in epoll_wait: poll() runs ready handlers and returns at once.
+    while (!ioc.stopped()) {
+      ioc.poll();
+    }
+  } else {
+    ioc.run();
+  }
 }
 
 }  // namespace

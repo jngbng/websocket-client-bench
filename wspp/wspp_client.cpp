@@ -1,3 +1,5 @@
+#include <poll.h>
+
 #include <chrono>
 #include <iostream>
 #include <locale>
@@ -101,7 +103,26 @@ void run(const CmdOpt& cmd) {
   auto interval = std::chrono::seconds(cmd.interval);
   auto timeout_at = std::chrono::steady_clock::now() + interval;
 
+  // wspp has no event loop: client.poll() checks its socket without blocking.
+  // Without --busy-poll, first sleep in poll(2) on every socket so wspp waits for
+  // events like the other clients do. TLS may hold decrypted bytes the socket
+  // no longer shows, so wss always spins.
+  const bool sleep_in_poll = !cmd.busy_poll && !cmd.secure;
+  if (!cmd.busy_poll && cmd.secure) {
+    std::cerr << "wspp: wss always busy-polls\n";
+  }
+  std::vector<pollfd> pfds(clients.size());
+
   while (true) {
+    if (sleep_in_poll) {
+      for (std::size_t i = 0; i < clients.size(); ++i) {
+        auto& transport = clients[i].impl.transport;
+        pfds[i] = pollfd{.fd = transport.handle(),
+                         .events = static_cast<short>(POLLIN | (transport.wants_write() ? POLLOUT : 0))};
+      }
+      // Bounded so the echo-mode report still runs while connections are idle.
+      ::poll(pfds.data(), pfds.size(), 100);
+    }
     for (auto& client : clients) {
       client.poll();
     }

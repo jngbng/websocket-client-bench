@@ -5,6 +5,7 @@
 # Every setting is an environment variable, e.g.:
 #   RATE=50000 PAYLOAD=1024 REPEAT=5 ./scripts/run_push.sh
 #   CLIENTS="beast lws" BURST=10 ./scripts/run_push.sh
+#   POLL_MODES=busy ./scripts/run_push.sh      # only --busy-poll runs
 #
 # Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
 # and summary.txt with the "total" line of every run.
@@ -24,6 +25,8 @@ DURATION=${DURATION:-30}
 REPEAT=${REPEAT:-3}
 CLIENTS=${CLIENTS:-"beast beast_coro wspp lws libhv"}
 PERF=${PERF:-0}  # 1: wrap clients in `perf stat`
+# sleep: wait in epoll/poll (default event loop), busy: --busy-poll
+POLL_MODES=${POLL_MODES:-"sleep busy"}
 
 declare -A BIN=(
   [beast]=boost_beast/beast_client
@@ -45,7 +48,7 @@ mkdir -p "$OUT"
   echo "governor: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
   echo "boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo n/a)"
   echo "load: $(cat /proc/loadavg)"
-  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES"
   echo
   lscpu -e 2>/dev/null || true
 } >"$OUT/env.txt"
@@ -58,8 +61,17 @@ trap cleanup EXIT
 
 for rep in $(seq 1 "$REPEAT"); do
   for name in $CLIENTS; do
+  for poll_mode in $POLL_MODES; do
     bin=$BUILD_DIR/${BIN[$name]}
-    tag=$name-r$rep
+    tag=$name-$poll_mode-r$rep
+    extra=()
+    if [[ $poll_mode == busy ]]; then
+      if [[ $name == libhv ]]; then
+        echo "== $tag skipped (libhv has no busy-poll mode)"
+        continue
+      fi
+      extra=(--busy-poll)
+    fi
     echo "== $tag"
 
     taskset -c "$SERVER_CPU" "$BUILD_DIR/push_server/push_server" \
@@ -69,7 +81,7 @@ for rep in $(seq 1 "$REPEAT"); do
     sleep 0.3
 
     client=(taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"
-      --payload "$PAYLOAD" --warmup "$WARMUP" --duration "$DURATION" --hgrm "$OUT/$tag.hgrm")
+      --payload "$PAYLOAD" --warmup "$WARMUP" --duration "$DURATION" --hgrm "$OUT/$tag.hgrm" "${extra[@]}")
     if [[ $PERF == 1 ]]; then
       client=(perf stat -e task-clock,cycles,instructions,cache-misses,context-switches -o "$OUT/$tag.perf" "${client[@]}")
     fi
@@ -85,8 +97,9 @@ for rep in $(seq 1 "$REPEAT"); do
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
 
-    grep -h "total" "$OUT/$tag.log" | tee -a "$OUT/summary.txt" || echo "  no summary, see $OUT/$tag.log"
+    grep -h "total" "$OUT/$tag.log" | sed "s/^/[$poll_mode] /" | tee -a "$OUT/summary.txt" || echo "  no summary, see $OUT/$tag.log"
     grep -h "late ticks" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
+  done
   done
 done
 

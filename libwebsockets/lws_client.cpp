@@ -298,7 +298,10 @@ int run(const CmdOpt& cmd) {
   }
 
   // Main loop to service connections
-  while (lws_service(context, 0) >= 0 && !interrupted) {
+  // lws ignores a positive timeout and sleeps until an event; a negative one
+  // makes the poll() non-blocking, which is what --busy-poll wants.
+  const int service_timeout = cmd.busy_poll ? -1 : 0;
+  while (lws_service(context, service_timeout) >= 0 && !interrupted) {
     ;
   }
 

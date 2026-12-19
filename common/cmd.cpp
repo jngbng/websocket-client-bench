@@ -76,6 +76,12 @@ std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]) {
       .default_value<std::string>("")
       .store_into(ret.hgrm_path);
 
+  program.add_argument("--busy-poll")
+      .help("Spin on a non-blocking event-loop poll instead of sleeping in epoll (uses 100% of the core)")
+      .default_value(false)
+      .implicit_value(true)
+      .store_into(ret.busy_poll);
+
   try {
     program.parse_args(argc, argv);
   } catch (const std::exception& err) {

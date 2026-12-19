@@ -102,5 +102,12 @@ int main(int argc, const char* const argv[]) {
 
   setlocale(LC_NUMERIC, "");
 
+  if (cmd->busy_poll) {
+    // EventLoop::run() always blocks in hloop_process_events(loop, HLOOP_MAX_BLOCK_TIME)
+    // and libhv offers no hook to change that timeout.
+    std::cerr << "libhv: --busy-poll is not supported\n";
+    return EXIT_FAILURE;
+  }
+
   return run(cmd.value());
 }

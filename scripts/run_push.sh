@@ -25,7 +25,7 @@ BURST=${BURST:-1}
 WARMUP=${WARMUP:-2}
 DURATION=${DURATION:-30}
 REPEAT=${REPEAT:-3}
-CLIENTS=${CLIENTS:-"beast beast_coro wspp lws libhv"}
+CLIENTS=${CLIENTS:-"beast beast_coro wspp lws libhv rawws"}
 PERF=${PERF:-0}  # 1: wrap clients in `perf stat`
 # sleep: wait in epoll/poll (default event loop), busy: --busy-poll
 POLL_MODES=${POLL_MODES:-"sleep busy"}
@@ -40,6 +40,7 @@ declare -A BIN=(
   [wspp]=wspp/wspp_client
   [lws]=libwebsockets/lws_client
   [libhv]=libhv/hv_client
+  [rawws]=rawws/rawws_client
 )
 
 OUT=results/$(date +%Y%m%d-%H%M%S)

@@ -27,3 +27,4 @@ test-data/
 
 # benchmark results
 /results/
+__pycache__/

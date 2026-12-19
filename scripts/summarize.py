@@ -77,7 +77,7 @@ def main():
     env = args.results_dir / "env.txt"
     if env.exists():
         for line in env.read_text().splitlines():
-            if line.startswith(("settings:", "boost:", "cmdline:", "load:")):
+            if line.startswith(("settings:", "boost:", "cmdline:", "load:", "nf_conntrack_buckets:")):
                 print(f"- {line}")
         print()
 

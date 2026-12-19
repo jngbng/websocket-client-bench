@@ -51,6 +51,8 @@ mkdir -p "$OUT"
   echo "governor: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
   echo "boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo n/a)"
   echo "load: $(cat /proc/loadavg)"
+  # Its periodic cleanup scans the whole table and stalls a core for ~3 ms (README).
+  echo "nf_conntrack_buckets: $(cat /proc/sys/net/netfilter/nf_conntrack_buckets 2>/dev/null || echo n/a)"
   echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS"
   echo
   lscpu -e 2>/dev/null || true

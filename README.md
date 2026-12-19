@@ -137,6 +137,11 @@ push_server: stall at 01:23:45.678901 (t=+14.212s) 2870 us during wait, cpu 2, c
 - `ctx switches invol`: 다른 작업에 CPU를 뺏긴 횟수. 0인데 멈췄다면 인터럽트, SMI, CPU 클럭·절전 상태 쪽을 의심한다.
 - 시각은 벽시계라 `journalctl -k`나 `dmesg -T`와 맞춰 볼 수 있다.
 
+**알려진 원인: nf_conntrack 정리 작업.** Fedora(커널 7.3, 연결 추적 테이블 262,144칸)에서는 61.44초마다 커널 작업(kworker)이 이 테이블 전체를 훑으며 그 CPU를 약 3ms 차지했다. cgroup 격리로는 막을 수 없어 30초 실행의 절반쯤에서 서버나 클라이언트가 약 2.9ms 밀렸다. 측정 전에 테이블을 줄이면 사라진다(재부팅하면 기본값으로 돌아온다):
+```
+$ sudo sysctl net.netfilter.nf_conntrack_buckets=8192
+```
+
 `run_push.sh`는 실행마다 `/proc/interrupts`와 `/proc/softirqs`를 `<tag>.irq.before/after`로 남긴다. 둘을 비교하면 그 실행 동안 서버 CPU에 어떤 인터럽트가 몇 번 왔는지 알 수 있다.
 
 ### busy-poll

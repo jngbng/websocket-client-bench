@@ -142,8 +142,8 @@ $ PERF=1 ./scripts/run_push.sh   # perf stat도 함께 기록
 $ sudo systemctl set-property --runtime user.slice AllowedCPUs=0-1,6-11
 $ sudo systemctl set-property --runtime system.slice AllowedCPUs=0-1,6-11
 $ sudo systemctl set-property --runtime init.scope AllowedCPUs=0-1,6-11
-# 벤치는 그 코어를 쓸 수 있는 scope에서 실행
-$ sudo systemd-run --scope -p AllowedCPUs=0-11 --uid=$USER ./scripts/run_push.sh
+# 벤치는 제한하지 않은 별도 slice에서 실행 (system.slice 아래면 위 제한에 같이 걸린다)
+$ sudo systemd-run --scope --slice=bench.slice -p AllowedCPUs=0-11 --uid=$USER ./scripts/run_push.sh
 # 되돌리기
 $ sudo systemctl set-property --runtime user.slice AllowedCPUs=
 $ sudo systemctl set-property --runtime system.slice AllowedCPUs=

@@ -2,7 +2,10 @@
 #include <locale.h>
 #include <signal.h>
 
+#include <optional>
+
 #include "common/cmd.h"
+#include "common/latency.h"
 
 namespace {
 
@@ -18,6 +21,10 @@ struct per_session_data__echo_ws {
   struct lws* wsi;
   int connection_index;
   send_buffer buffer;
+  // push mode: the current message, which lws may deliver in several chunks
+  bool in_message;
+  std::uint64_t sent_ns;
+  std::size_t message_bytes;
 };
 
 // Struct to store per-vhost, per-protocol data
@@ -31,6 +38,7 @@ struct vhd__echo_ws {
   int connections_to_open;
   int responses;
   std::size_t response_bytes;
+  bench::LatencyRecorder* latency;  // set in push mode
 };
 
 static void sul_stats_timer_cb(lws_sorted_usec_list_t* sul) {
@@ -72,7 +80,8 @@ static void next_connection(struct vhd__echo_ws* vhd) {
     if (wsi == nullptr) {
       *vhd->interrupted = 5;
     }
-  } else {
+  } else if (vhd->latency == nullptr) {
+    // In push mode the latency recorder prints its own report.
     lwsl_user("Running benchmark now...");
     lws_sul_schedule(vhd->context, 0, &vhd->sul, sul_stats_timer_cb, vhd->cmd_opt->interval * LWS_US_PER_SEC);
   }
@@ -98,6 +107,9 @@ static int callback_client(struct lws* wsi, enum lws_callback_reasons reason, vo
 
       vhd->cmd_opt = (const CmdOpt*)lws_pvo_search((const struct lws_protocol_vhost_options*)in, "cmd_opt")->value;
 
+      vhd->latency =
+          (bench::LatencyRecorder*)lws_pvo_search((const struct lws_protocol_vhost_options*)in, "latency")->value;
+
       vhd->connections_to_open = vhd->cmd_opt->connections;
       vhd->responses = 0;
       vhd->response_bytes = 0ul;
@@ -112,7 +124,9 @@ static int callback_client(struct lws* wsi, enum lws_callback_reasons reason, vo
     case LWS_CALLBACK_CLIENT_ESTABLISHED:
       lwsl_user("Client established\n");
       next_connection(vhd);
-      lws_callback_on_writable(wsi);
+      if (vhd->latency == nullptr) {
+        lws_callback_on_writable(wsi);
+      }
       break;
 
     case LWS_CALLBACK_CLIENT_WRITEABLE: {
@@ -135,6 +149,21 @@ static int callback_client(struct lws* wsi, enum lws_callback_reasons reason, vo
       //           lws_is_first_fragment(wsi),
       //           lws_is_final_fragment(wsi),
       //           lws_frame_is_binary(wsi));
+
+      if (vhd->latency) {
+        // The stamp is at the start of the message; record once the last chunk arrives.
+        if (!pss->in_message) {
+          pss->in_message = true;
+          pss->sent_ns = bench::decode_timestamp(std::string_view((const char*)in, len));
+          pss->message_bytes = 0;
+        }
+        pss->message_bytes += len;
+        if (lws_is_final_fragment(wsi) && lws_remaining_packet_payload(wsi) == 0) {
+          pss->in_message = false;
+          vhd->latency->record(pss->sent_ns, pss->message_bytes, bench::now_ns());
+        }
+        break;
+      }
 
       vhd->response_bytes += len;
 
@@ -199,8 +228,20 @@ int run(const CmdOpt& cmd) {
 
   lws_set_log_level(LLL_ERR | LLL_WARN | LLL_NOTICE | LLL_USER, NULL);
 
-  struct lws_protocol_vhost_options pvo_cmd = {
+  std::optional<bench::LatencyRecorder> latency;
+  if (cmd.mode == BenchMode::push) {
+    latency.emplace("lws", cmd);
+  }
+
+  struct lws_protocol_vhost_options pvo_latency = {
       NULL,
+      NULL,
+      "latency",
+      (const char*)(latency ? &*latency : nullptr),
+  };
+
+  struct lws_protocol_vhost_options pvo_cmd = {
+      &pvo_latency,
       NULL,
       "cmd_opt",
       (const char*)&cmd,

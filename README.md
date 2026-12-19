@@ -96,6 +96,31 @@ CPU: AMD Ryzen 5 5560U with Radeon Graphics
   - https://github.com/cesanta/mongoose
 
 
+## 수신 지연 측정 (push 모드)
+
+echo 처리량은 트레이딩 클라이언트에 중요한 "거래소가 보낸 메시지를 받아 콜백이 불리기까지 걸리는 시간"의 분포를 보여주지 않는다. push 모드는 이것을 잰다.
+
+- `push_server`가 정해진 시각표(`--rate`, `--burst`)대로 TEXT 프레임을 보낸다. payload 앞 20바이트에 **보내기로 예정된 시각**(CLOCK_MONOTONIC ns)을 적는다. 서버나 클라이언트가 밀려도 예정 시각 기준이라 지연이 숨지 않는다(coordinated omission 방지).
+- 클라이언트는 `--mode push`로 실행하면 요청을 보내지 않고, 메시지 콜백에서 `현재 시각 - 예정 시각`을 HdrHistogram에 기록한다(`common/latency.h`).
+- `--interval`초마다 구간 p50/p90/p99/p99.9/p99.99/max를, `--warmup` 이후 `--duration`초가 지나면 전체 요약을 출력하고 종료한다. `--hgrm`을 주면 전체 히스토그램을 파일로 남긴다(µs 단위).
+- 서버는 프레임을 미리 만들어 두고 타임스탬프만 바꿔 `send()`하므로 거의 일을 하지 않는다. 틱 사이에는 busy-wait하므로 전용 코어에 고정한다.
+- `uwebsockets/load_test_websocket`은 클라이언트 라이브러리가 아니라서 push 모드가 없다.
+
+직접 실행:
+```
+$ taskset -c 2 ./build/push_server/push_server --connections 1 --rate 10000 --payload 512
+$ taskset -c 4 ./build/boost_beast/beast_client --mode push --port 9002 --connections 1 --payload 512 --warmup 2 --duration 30
+```
+
+스크립트로 전체 실행(클라이언트별 반복, 환경 정보와 결과를 `results/<시각>/`에 저장):
+```
+$ ./scripts/run_push.sh
+$ RATE=50000 PAYLOAD=1024 REPEAT=5 CLIENTS="beast lws" ./scripts/run_push.sh
+$ PERF=1 ./scripts/run_push.sh   # perf stat도 함께 기록
+```
+
+`SERVER_CPU`(기본 2)와 `CLIENT_CPU`(기본 4)는 서로 다른 물리 코어여야 한다. Ryzen 5 5560U에서는 SMT 쌍이 (0,1) (2,3) … (10,11)이다(`lscpu -e`로 확인).
+
 ## 측정 오차 줄이기
 
 https://it-jinsu.tistory.com/3

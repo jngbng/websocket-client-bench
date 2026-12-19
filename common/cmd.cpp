@@ -51,6 +51,31 @@ std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]) {
       .scan<'u', unsigned int>()
       .store_into(ret.interval);
 
+  std::string mode;
+  program.add_argument("--mode")
+      .help("echo: round-trip throughput against ws_echo_server, push: receive latency from push_server")
+      .default_value<std::string>("echo")
+      .choices("echo", "push")
+      .store_into(mode);
+
+  program.add_argument("--warmup")
+      .help("[push] Seconds to ignore after the first message")
+      .default_value(2u)
+      .scan<'u', unsigned int>()
+      .store_into(ret.warmup);
+
+  program.add_argument("--duration")
+      .help("[push] Seconds to measure after warmup, then print the summary and exit (0 = run forever)")
+      .default_value(30u)
+      .scan<'u', unsigned int>()
+      .store_into(ret.duration);
+
+  program.add_argument("--hgrm")
+      .help("[push] Write the latency histogram (microseconds, HdrHistogram text format) to this file")
+      .metavar("PATH")
+      .default_value<std::string>("")
+      .store_into(ret.hgrm_path);
+
   try {
     program.parse_args(argc, argv);
   } catch (const std::exception& err) {
@@ -58,6 +83,8 @@ std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]) {
     std::cerr << program;
     return std::nullopt;
   }
+
+  ret.mode = mode == "push" ? BenchMode::push : BenchMode::echo;
 
   return ret;
 }

@@ -24,3 +24,6 @@ test-data/
 
 /.env
 /.configure
+
+# benchmark results
+/results/

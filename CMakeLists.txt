@@ -50,6 +50,7 @@ find_package(certify)
 # set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" CACHE STRING "Directory to generate executables" FORCE)
 
 add_subdirectory(common)
+add_subdirectory(push_server)
 add_subdirectory(uwebsockets)
 add_subdirectory(wspp)
 add_subdirectory(boost_beast)

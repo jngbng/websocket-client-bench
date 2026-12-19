@@ -119,6 +119,12 @@ $ RATE=50000 PAYLOAD=1024 REPEAT=5 CLIENTS="beast lws" ./scripts/run_push.sh
 $ PERF=1 ./scripts/run_push.sh   # perf stat도 함께 기록
 ```
 
+결과 폴더를 Markdown 표로 정리(반복 실행의 중앙값, 최악 max, late ticks, 실패 수):
+```
+$ python3 scripts/summarize.py results/<시각>          # 클라이언트 × 모드 요약
+$ python3 scripts/summarize.py results/<시각> --runs   # 실행별 행도 함께
+```
+
 `SERVER_CPU`(기본 2)와 `CLIENT_CPU`(기본 4)는 서로 다른 물리 코어여야 한다. Ryzen 5 5560U에서는 SMT 쌍이 (0,1) (2,3) … (10,11)이다(`lscpu -e`로 확인).
 
 ### busy-poll

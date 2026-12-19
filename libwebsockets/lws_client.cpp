@@ -305,6 +305,10 @@ int run(const CmdOpt& cmd) {
     ;
   }
 
+  if (latency) {
+    latency->abort_run("service loop ended (connection closed?)");
+  }
+
   lws_context_destroy(context);
 
   return EXIT_SUCCESS;

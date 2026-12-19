@@ -166,6 +166,11 @@ void LatencyRecorder::watchdog() {
   }
 }
 
+void LatencyRecorder::abort_run(const char* why) {
+  std::printf("[%s] ERROR %s before the measurement finished\n", name_.c_str(), why);
+  finish(2);
+}
+
 void LatencyRecorder::finish(int exit_code) {
   print_percentiles("total", name_, total_hist_);
   if (malformed_ != 0 || negative_ != 0) {

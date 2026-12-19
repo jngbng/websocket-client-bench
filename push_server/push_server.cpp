@@ -376,7 +376,8 @@ int main(int argc, const char* const argv[]) {
         service_all(now);
       }
     }
-    if (clients.empty()) {
+    // A signal cuts the wait short: don't send a frame stamped in the future.
+    if (clients.empty() || g_stop) {
       break;
     }
 

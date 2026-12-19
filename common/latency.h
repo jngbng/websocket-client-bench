@@ -55,6 +55,10 @@ class LatencyRecorder {
   // `sent_ns` == 0 counts as malformed.
   void record(std::uint64_t sent_ns, std::size_t payload_bytes, std::uint64_t recv_ns);
 
+  // Call when the connection or event loop ends before --duration is reached:
+  // prints `why`, the partial result if any, and exits with code 2.
+  [[noreturn]] void abort_run(const char* why);
+
  private:
   void report_interval(std::uint64_t now);
   [[noreturn]] void finish(int exit_code = 0);

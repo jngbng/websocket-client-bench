@@ -58,13 +58,16 @@ int init_client(Client& client, BenchData& config) {
     client.send(std::string_view(config.request_data));
   });
 
-  client.on_close([](wspp::close_event e) {
+  client.on_close([&](wspp::close_event e) {
     // e.reason: aborted, normal, remote
     std::cout << "client close with reason[" << magic_enum::enum_name(e.reason) << "]";
     if (e.code) {
       std::cout << " and with code[" << magic_enum::enum_name(e.code.value()) << "]";
     }
     std::cout << '\n';
+    if (config.latency) {
+      config.latency->abort_run("connection closed");
+    }
   });
 
   client.on_open([&] {

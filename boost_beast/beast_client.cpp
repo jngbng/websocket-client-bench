@@ -188,6 +188,11 @@ void run(const CmdOpt& cmd) {
   } else {
     ioc.run();
   }
+
+  // run() only returns once every connection is gone.
+  if (bench_data.latency) {
+    bench_data.latency->abort_run("event loop ended (connection closed?)");
+  }
 }
 
 }  // namespace

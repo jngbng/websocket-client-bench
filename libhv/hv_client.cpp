@@ -36,8 +36,12 @@ int init_client(WebSocketClient& ws, BenchData& config) {
     ws.send(config.request_data);
   };
 
-  ws.onclose = []() {
+  ws.onclose = [&]() {
     printf("onclose\n");
+    if (config.latency) {
+      // Otherwise libhv reconnects forever and the run never ends.
+      config.latency->abort_run("connection closed");
+    }
   };
 
   // reconnect: 1,2,4,8,10,10,10...
@@ -101,6 +105,13 @@ int main(int argc, const char* const argv[]) {
   }
 
   setlocale(LC_NUMERIC, "");
+
+  if (cmd->busy_poll) {
+    // EventLoop::run() always blocks in hloop_process_events(loop, HLOOP_MAX_BLOCK_TIME)
+    // and libhv offers no hook to change that timeout.
+    std::cerr << "libhv: --busy-poll is not supported\n";
+    return EXIT_FAILURE;
+  }
 
   return run(cmd.value());
 }

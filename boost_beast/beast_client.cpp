@@ -180,7 +180,19 @@ void run(const CmdOpt& cmd) {
     });
   }
 
-  ioc.run();
+  if (cmd.busy_poll) {
+    // Never sleep in epoll_wait: poll() runs ready handlers and returns at once.
+    while (!ioc.stopped()) {
+      ioc.poll();
+    }
+  } else {
+    ioc.run();
+  }
+
+  // run() only returns once every connection is gone.
+  if (bench_data.latency) {
+    bench_data.latency->abort_run("event loop ended (connection closed?)");
+  }
 }
 
 }  // namespace

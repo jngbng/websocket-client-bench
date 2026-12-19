@@ -3,6 +3,7 @@
 #include <hdr/hdr_histogram.h>
 #include <time.h>
 
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,11 @@ constexpr std::int64_t kHighest = 10'000'000'000;
 constexpr int kSigFigs = 3;
 
 constexpr std::uint64_t kNsPerSec = 1'000'000'000ull;
+
+// Watchdog limits.
+constexpr std::uint64_t kFirstMessageTimeoutNs = 30 * kNsPerSec;
+constexpr std::uint64_t kStallTimeoutNs = 5 * kNsPerSec;
+constexpr auto kWatchdogPeriod = std::chrono::milliseconds(500);
 
 hdr_histogram* make_hist() {
   hdr_histogram* h = nullptr;
@@ -70,15 +76,25 @@ std::uint64_t decode_timestamp(std::string_view payload) {
 }
 
 LatencyRecorder::LatencyRecorder(std::string name, const CmdOpt& opt)
-    : name_(std::move(name)), opt_(opt), interval_hist_(make_hist()), total_hist_(make_hist()) {
+    : name_(std::move(name)),
+      opt_(opt),
+      interval_hist_(make_hist()),
+      total_hist_(make_hist()),
+      created_ns_(now_ns()),
+      watchdog_([this] {
+        watchdog();
+      }) {
 }
 
 LatencyRecorder::~LatencyRecorder() {
+  // The process normally ends in finish() via _Exit; this runs only on early teardown.
+  watchdog_.detach();
   hdr_close(interval_hist_);
   hdr_close(total_hist_);
 }
 
 void LatencyRecorder::record(std::uint64_t sent_ns, std::size_t payload_bytes, std::uint64_t recv_ns) {
+  last_recv_ns_.store(recv_ns, std::memory_order_relaxed);
   if (first_ns_ == 0) [[unlikely]] {
     first_ns_ = recv_ns;
     measure_from_ns_ = recv_ns + opt_.warmup * kNsPerSec;
@@ -129,7 +145,33 @@ void LatencyRecorder::report_interval(std::uint64_t now) {
   next_report_ns_ = now + opt_.interval * kNsPerSec;
 }
 
-void LatencyRecorder::finish() {
+void LatencyRecorder::watchdog() {
+  // Sleeps between checks, so it barely touches the measured core.
+  while (true) {
+    std::this_thread::sleep_for(kWatchdogPeriod);
+    const std::uint64_t now = now_ns();
+    const std::uint64_t last = last_recv_ns_.load(std::memory_order_relaxed);
+    if (last == 0 && now - created_ns_ > kFirstMessageTimeoutNs) {
+      std::printf("[%s] ERROR no message within %llus; is push_server running?\n", name_.c_str(),
+                  static_cast<unsigned long long>(kFirstMessageTimeoutNs / kNsPerSec));
+      std::fflush(stdout);
+      std::_Exit(2);
+    }
+    if (last != 0 && now > last && now - last > kStallTimeoutNs) {
+      // Not thread-safe with on_message, but the message thread has been idle for seconds.
+      std::printf("[%s] ERROR no message for %llus; connection lost? partial result follows\n", name_.c_str(),
+                  static_cast<unsigned long long>(kStallTimeoutNs / kNsPerSec));
+      finish(2);
+    }
+  }
+}
+
+void LatencyRecorder::abort_run(const char* why) {
+  std::printf("[%s] ERROR %s before the measurement finished\n", name_.c_str(), why);
+  finish(2);
+}
+
+void LatencyRecorder::finish(int exit_code) {
   print_percentiles("total", name_, total_hist_);
   if (malformed_ != 0 || negative_ != 0) {
     std::printf("[%s] malformed=%" PRIu64 " negative=%" PRIu64 "\n", name_.c_str(), malformed_, negative_);
@@ -146,7 +188,7 @@ void LatencyRecorder::finish() {
   }
   std::fflush(stdout);
   // Skip destructors: the libraries' event loops may still be running on other threads.
-  std::_Exit(EXIT_SUCCESS);
+  std::_Exit(exit_code);
 }
 
 }  // namespace bench

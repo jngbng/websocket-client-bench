@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Summarize a run_push.sh results directory as Markdown tables.
+
+    python3 scripts/summarize.py results/20261220-000220
+    python3 scripts/summarize.py results/20261220-000220 --runs   # also one row per run
+
+Reads <client>-<mode>-r<rep>.log (the client's "total" line) and
+<client>-<mode>-r<rep>.server.log ("late ticks"). For each client and poll
+mode it shows the median over repeats of every percentile, the worst max, the
+late ticks summed over runs, and how many runs failed or had late ticks.
+Failed runs (no total line, or an ERROR line) are left out of the medians.
+"""
+
+import argparse
+import re
+import statistics
+import sys
+from pathlib import Path
+
+RUN_RE = re.compile(r"^(?P<client>.+)-(?P<mode>sleep|busy)-r(?P<rep>\d+)\.log$")
+TOTAL_RE = re.compile(r"\] total (?P<fields>.*)$")
+FIELD_RE = re.compile(r"(\S+?)=([\d.]+)(?:us)?")
+LATE_RE = re.compile(r"ticks (\d+), late ticks (\d+)")
+
+PCTS = ["p50", "p90", "p99", "p99.9", "p99.99", "max"]
+
+
+def parse_run(log: Path):
+    run = {"failed": False, "late": None, "ticks": None}
+    text = log.read_text(errors="replace")
+    total = None
+    for line in text.splitlines():
+        if "ERROR" in line:
+            run["failed"] = True
+        m = TOTAL_RE.search(line)
+        if m:
+            total = dict(FIELD_RE.findall(m.group("fields")))
+    if total is None:
+        run["failed"] = True
+    else:
+        run["n"] = int(float(total.get("n", 0)))
+        for p in PCTS:
+            run[p] = float(total[p])
+    server = log.with_name(log.name[: -len(".log")] + ".server.log")
+    if server.exists():
+        m = LATE_RE.search(server.read_text(errors="replace"))
+        if m:
+            run["ticks"], run["late"] = int(m.group(1)), int(m.group(2))
+    return run
+
+
+def fmt(v):
+    if v is None:
+        return "-"
+    return f"{v:,.1f}" if v < 1000 else f"{v:,.0f}"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("results_dir", type=Path)
+    ap.add_argument("--runs", action="store_true", help="also print one row per run")
+    args = ap.parse_args()
+
+    runs = {}
+    for log in sorted(args.results_dir.glob("*.log")):
+        m = RUN_RE.match(log.name)
+        if not m:
+            continue
+        key = (m.group("client"), m.group("mode"))
+        run = parse_run(log)
+        run["rep"] = int(m.group("rep"))
+        runs.setdefault(key, []).append(run)
+
+    if not runs:
+        sys.exit(f"no run logs found in {args.results_dir}")
+
+    env = args.results_dir / "env.txt"
+    if env.exists():
+        for line in env.read_text().splitlines():
+            if line.startswith(("settings:", "boost:", "cmdline:", "load:")):
+                print(f"- {line}")
+        print()
+
+    print("Latency in µs: median over successful runs (max column: worst run).")
+    print()
+    print("| client | mode | runs ok/total | " + " | ".join(PCTS) + " | late ticks (runs) |")
+    print("|---|---|---|" + "---:|" * len(PCTS) + "---|")
+    for (client, mode), rs in sorted(runs.items()):
+        ok = [r for r in rs if not r["failed"]]
+        cells = []
+        for p in PCTS:
+            vals = [r[p] for r in ok]
+            if not vals:
+                cells.append("-")
+            elif p == "max":
+                cells.append(fmt(max(vals)))
+            else:
+                cells.append(fmt(statistics.median(vals)))
+        lates = [r["late"] for r in rs if r["late"] is not None]
+        late_runs = sum(1 for v in lates if v > 0)
+        late = f"{sum(lates)} ({late_runs})" if lates else "-"
+        print(f"| {client} | {mode} | {len(ok)}/{len(rs)} | " + " | ".join(cells) + f" | {late} |")
+
+    if args.runs:
+        print()
+        print("| client | mode | rep | status | " + " | ".join(PCTS) + " | late ticks |")
+        print("|---|---|---:|---|" + "---:|" * len(PCTS) + "---:|")
+        for (client, mode), rs in sorted(runs.items()):
+            for r in sorted(rs, key=lambda r: r["rep"]):
+                status = "FAILED" if r["failed"] else "ok"
+                cells = [fmt(r.get(p)) for p in PCTS]
+                late = "-" if r["late"] is None else str(r["late"])
+                print(f"| {client} | {mode} | {r['rep']} | {status} | " + " | ".join(cells) + f" | {late} |")
+
+
+if __name__ == "__main__":
+    main()

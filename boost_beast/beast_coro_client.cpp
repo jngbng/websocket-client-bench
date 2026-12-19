@@ -6,6 +6,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <locale>
@@ -108,10 +109,20 @@ void run(const CmdOpt& cmd) {
   }
 
   for (int i = 0; i < cmd.connections; ++i) {
-    net::co_spawn(ioc, run_client(&bench_data), [](std::exception_ptr e) {
-      if (e) {
-        std::rethrow_exception(e);
+    net::co_spawn(ioc, run_client(&bench_data), [&bench_data](std::exception_ptr e) {
+      if (!e) {
+        return;
       }
+      if (bench_data.latency) {
+        // A closed connection surfaces here as an exception (e.g. End of file).
+        try {
+          std::rethrow_exception(e);
+        } catch (const std::exception& ex) {
+          std::printf("%s\n", ex.what());
+        }
+        bench_data.latency->abort_run("connection closed");
+      }
+      std::rethrow_exception(e);
     });
   }
 
@@ -138,7 +149,19 @@ void run(const CmdOpt& cmd) {
                   });
   }
 
-  ioc.run();
+  if (cmd.busy_poll) {
+    // Never sleep in epoll_wait: poll() runs ready handlers and returns at once.
+    while (!ioc.stopped()) {
+      ioc.poll();
+    }
+  } else {
+    ioc.run();
+  }
+
+  // run() only returns once every connection is gone.
+  if (bench_data.latency) {
+    bench_data.latency->abort_run("event loop ended (connection closed?)");
+  }
 }
 
 }  // namespace

@@ -23,6 +23,7 @@ struct CmdOpt {
   unsigned int warmup;  // push mode: seconds ignored after the first message
   unsigned int duration;  // push mode: seconds measured after warmup, 0 = forever
   std::string hgrm_path;  // push mode: write the total histogram here
+  bool busy_poll;  // spin on a non-blocking event-loop poll instead of sleeping in epoll
 };
 
 std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]);

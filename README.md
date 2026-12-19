@@ -119,7 +119,50 @@ $ RATE=50000 PAYLOAD=1024 REPEAT=5 CLIENTS="beast lws" ./scripts/run_push.sh
 $ PERF=1 ./scripts/run_push.sh   # perf stat도 함께 기록
 ```
 
+결과 폴더를 Markdown 표로 정리(반복 실행의 중앙값, 최악 max, late ticks, 실패 수):
+```
+$ python3 scripts/summarize.py results/<시각>          # 클라이언트 × 모드 요약
+$ python3 scripts/summarize.py results/<시각> --runs   # 실행별 행도 함께
+```
+
 `SERVER_CPU`(기본 2)와 `CLIENT_CPU`(기본 4)는 서로 다른 물리 코어여야 한다. Ryzen 5 5560U에서는 SMT 쌍이 (0,1) (2,3) … (10,11)이다(`lscpu -e`로 확인).
+
+### busy-poll
+
+`--busy-poll`을 주면 이벤트 루프가 epoll/poll에서 잠들지 않고 non-blocking으로 계속 돈다. 코어 하나를 100% 쓰는 대신, 잠들었다 깨어나는 비용과 그 사이 다른 작업에 밀리는 일이 사라진다. `run_push.sh`는 기본으로 두 모드(`POLL_MODES="sleep busy"`)를 모두 돈다.
+
+| 클라이언트 | 기본(sleep) | `--busy-poll` |
+| --- | --- | --- |
+| beast, beast_coro | `io_context::run()` | `io_context::poll()` 반복 |
+| lws | `lws_service(ctx, 0)` (이벤트까지 대기) | `lws_service(ctx, -1)` (대기 없음) |
+| wspp | 모든 소켓에 `poll(2)`로 대기 후 처리 (ws만, wss는 항상 spin) | `client.poll()` 반복 |
+| libhv | `EventLoop::run()` | 지원 안 함 (대기 시간을 바꿀 수 없음) |
+
+이전 버전의 wspp는 항상 busy-poll이었다. 지금은 기본이 다른 클라이언트와 같은 sleep 모드다.
+
+### 코어 격리
+
+다른 프로세스가 측정 코어에 올라오면 꼬리 지연이 튄다. 재부팅 없이 systemd cgroup으로 일반 작업을 다른 코어로 몰아낼 수 있다(재부팅하면 원래대로 돌아온다):
+```
+# 서버 2,3 / 클라이언트 4,5 물리 코어를 비우기
+$ sudo systemctl set-property --runtime user.slice AllowedCPUs=0-1,6-11
+$ sudo systemctl set-property --runtime system.slice AllowedCPUs=0-1,6-11
+$ sudo systemctl set-property --runtime init.scope AllowedCPUs=0-1,6-11
+# 벤치는 제한하지 않은 별도 slice에서 실행 (system.slice 아래면 위 제한에 같이 걸린다)
+$ sudo systemd-run --scope --slice=bench.slice -p AllowedCPUs=0-11 --uid=$USER ./scripts/run_push.sh
+# 되돌리기
+$ sudo systemctl set-property --runtime user.slice AllowedCPUs=
+$ sudo systemctl set-property --runtime system.slice AllowedCPUs=
+$ sudo systemctl set-property --runtime init.scope AllowedCPUs=
+```
+
+커널 스레드와 타이머 틱까지 막으려면 부팅 옵션을 쓴다(재부팅 필요):
+```
+$ sudo grubby --update-kernel=ALL --args="isolcpus=2-5 nohz_full=2-5 rcu_nocbs=2-5"
+$ sudo grubby --update-kernel=ALL --remove-args="isolcpus nohz_full rcu_nocbs"   # 되돌리기
+```
+
+loopback은 NIC 인터럽트가 없어서 패킷 처리(softirq)가 대부분 보내는 쪽 CPU에서 돈다. 그래서 서버 코어도 함께 비워야 한다.
 
 ## 측정 오차 줄이기
 

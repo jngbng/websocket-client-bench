@@ -127,6 +127,18 @@ $ python3 scripts/summarize.py results/<시각> --runs   # 실행별 행도 함�
 
 `SERVER_CPU`(기본 2)와 `CLIENT_CPU`(기본 4)는 서로 다른 물리 코어여야 한다. Ryzen 5 5560U에서는 SMT 쌍이 (0,1) (2,3) … (10,11)이다(`lscpu -e`로 확인).
 
+### 서버 멈춤 추적
+
+서버가 밀리면 그 사이 모든 메시지가 늦게 찍혀 p99.99와 max가 서버 탓으로 부풀려진다. 서버는 종료할 때 `late ticks`(한 주기 이상 늦게 시작한 틱 수)와 함께, 송신 루프가 `--stall-us`(기본 500µs) 이상 멈춘 구간을 출력한다:
+```
+push_server: stall at 01:23:45.678901 (t=+14.212s) 2870 us during wait, cpu 2, ctx switches invol 0 vol 0, faults minor 0 major 0
+```
+- `during`: 멈춘 동안 하던 일 (`wait` 틱 대기, `send` 전송, `service` 클라이언트 프레임 읽기)
+- `ctx switches invol`: 다른 작업에 CPU를 뺏긴 횟수. 0인데 멈췄다면 인터럽트, SMI, CPU 클럭·절전 상태 쪽을 의심한다.
+- 시각은 벽시계라 `journalctl -k`나 `dmesg -T`와 맞춰 볼 수 있다.
+
+`run_push.sh`는 실행마다 `/proc/interrupts`와 `/proc/softirqs`를 `<tag>.irq.before/after`로 남긴다. 둘을 비교하면 그 실행 동안 서버 CPU에 어떤 인터럽트가 몇 번 왔는지 알 수 있다.
+
 ### busy-poll
 
 `--busy-poll`을 주면 이벤트 루프가 epoll/poll에서 잠들지 않고 non-blocking으로 계속 돈다. 코어 하나를 100% 쓰는 대신, 잠들었다 깨어나는 비용과 그 사이 다른 작업에 밀리는 일이 사라진다. `run_push.sh`는 기본으로 두 모드(`POLL_MODES="sleep busy"`)를 모두 돈다.

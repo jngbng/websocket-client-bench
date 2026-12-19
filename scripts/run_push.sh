@@ -83,6 +83,8 @@ for rep in $(seq 1 "$REPEAT"); do
       extra+=(--busy-poll)
     fi
     echo "== $tag"
+    # Interrupt counts per CPU before/after: which ones hit SERVER_CPU during a stall.
+    cat /proc/interrupts /proc/softirqs >"$OUT/$tag.irq.before" 2>/dev/null || true
 
     taskset -c "$SERVER_CPU" "$BUILD_DIR/push_server/push_server" \
       --port "$PORT" --connections "$CONNECTIONS" --rate "$RATE" --payload "$PAYLOAD" --burst "$BURST" "${tls[@]}" \
@@ -114,10 +116,11 @@ for rep in $(seq 1 "$REPEAT"); do
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
+    cat /proc/interrupts /proc/softirqs >"$OUT/$tag.irq.after" 2>/dev/null || true
 
     grep -h "total" "$OUT/$tag.log" | sed "s/^/$mark[$transport $poll_mode] /" | tee -a "$OUT/summary.txt" ||
       echo "${mark}[$transport $poll_mode] [$name] no summary, see $OUT/$tag.log" | tee -a "$OUT/summary.txt"
-    grep -h "late ticks" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
+    grep -h "late ticks\|stalls >=\|stall at" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
   done
   done
   done

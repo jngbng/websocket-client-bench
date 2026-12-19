@@ -86,7 +86,14 @@ for rep in $(seq 1 "$REPEAT"); do
     if [[ $PERF == 1 ]]; then
       client=(perf stat -e task-clock,cycles,instructions,cache-misses,context-switches -o "$OUT/$tag.perf" "${client[@]}")
     fi
-    "${client[@]}" >"$OUT/$tag.log" 2>&1 || echo "  client exited with $?"
+    status=0
+    "${client[@]}" >"$OUT/$tag.log" 2>&1 || status=$?
+    # Non-zero: the run ended early (connection lost, timeout, crash); its numbers are partial.
+    mark=""
+    if [[ $status != 0 ]]; then
+      mark="[FAILED exit=$status] "
+      echo "  client exited with $status, see $OUT/$tag.log"
+    fi
 
     # The server stops by itself once the client disconnects; signal it only if it lingers.
     # Either way it prints "done, ticks N, late ticks M" before exiting.
@@ -98,7 +105,8 @@ for rep in $(seq 1 "$REPEAT"); do
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
 
-    grep -h "total" "$OUT/$tag.log" | sed "s/^/[$poll_mode] /" | tee -a "$OUT/summary.txt" || echo "  no summary, see $OUT/$tag.log"
+    grep -h "total" "$OUT/$tag.log" | sed "s/^/$mark[$poll_mode] /" | tee -a "$OUT/summary.txt" ||
+      echo "${mark}[$poll_mode] [$name] no summary, see $OUT/$tag.log" | tee -a "$OUT/summary.txt"
     grep -h "late ticks" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
   done
   done

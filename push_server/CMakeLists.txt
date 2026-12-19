@@ -4,6 +4,7 @@ target_link_libraries(
   push_server
   PRIVATE
   argparse::argparse
+  OpenSSL::SSL
   OpenSSL::Crypto
   common
 )

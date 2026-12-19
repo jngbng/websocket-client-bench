@@ -69,7 +69,9 @@ static void next_connection(struct vhd__echo_ws* vhd) {
     ccinfo.origin = ccinfo.host;
     ccinfo.ssl_connection = 0;
     if (cmd_opt->secure) {
-      ccinfo.ssl_connection |= LCCSCF_USE_SSL;
+      // Bench only: the push server uses a throwaway self-signed certificate.
+      ccinfo.ssl_connection |= LCCSCF_USE_SSL | LCCSCF_ALLOW_SELFSIGNED | LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK |
+                               LCCSCF_ALLOW_EXPIRED | LCCSCF_ALLOW_INSECURE;
     }
     ccinfo.vhost = vhd->vhost;
     // ccinfo.iface = *vhd->iface;

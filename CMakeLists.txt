@@ -38,10 +38,17 @@ endif()
 
 include(cmake/CPM.cmake)
 
-CPMAddPackage("gh:ithewei/libhv@1.3.4")
+find_package(OpenSSL REQUIRED)
+
+# libhv with OpenSSL, for wss:// (--secure).
+CPMAddPackage(
+  NAME libhv
+  GITHUB_REPOSITORY ithewei/libhv
+  VERSION 1.3.4
+  OPTIONS "WITH_OPENSSL ON"
+)
 
 find_package(uwebsockets)
-find_package(OpenSSL REQUIRED)
 find_package(magic_enum)
 find_package(argparse REQUIRED)
 find_package(Boost)

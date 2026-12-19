@@ -9,13 +9,21 @@
 // clients sent: pings get a pong (libhv drops the connection after ~12 s
 // without one), a close frame ends that client, anything else is ignored.
 //
+// With --secure it speaks wss: TLS with a throwaway self-signed certificate
+// made at startup (clients must skip verification), one TLS record per frame.
+//
 // Run it pinned to its own physical core: the sender busy-waits between ticks.
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -49,6 +57,7 @@ struct Options {
   std::size_t payload;
   unsigned int burst;  // messages sent back to back per tick
   unsigned int duration;  // seconds, 0 = forever
+  bool secure;  // wss
 };
 
 bool parse(int argc, const char* const argv[], Options& opt) {
@@ -82,6 +91,11 @@ bool parse(int argc, const char* const argv[], Options& opt) {
       .default_value(0u)
       .scan<'u', unsigned int>()
       .store_into(opt.duration);
+  program.add_argument("-s", "--secure")
+      .help("Serve wss:// with a self-signed certificate made at startup")
+      .default_value(false)
+      .implicit_value(true)
+      .store_into(opt.secure);
   try {
     program.parse_args(argc, argv);
   } catch (const std::exception& err) {
@@ -93,6 +107,24 @@ bool parse(int argc, const char* const argv[], Options& opt) {
     return false;
   }
   return true;
+}
+
+// One accepted client: plain TCP, or TLS when `ssl` is set.
+struct Conn {
+  int fd = -1;
+  SSL* ssl = nullptr;
+  std::string rx;  // bytes received but not yet parsed into whole frames
+};
+
+void close_conn(Conn& c) {
+  if (c.ssl) {
+    SSL_free(c.ssl);
+    c.ssl = nullptr;
+  }
+  if (c.fd >= 0) {
+    ::close(c.fd);
+    c.fd = -1;
+  }
 }
 
 bool send_all(int fd, const char* data, std::size_t len) {
@@ -110,6 +142,78 @@ bool send_all(int fd, const char* data, std::size_t len) {
   return true;
 }
 
+// Waits until `fd` is ready for what OpenSSL asked for. False on error or stop.
+bool wait_ssl(const Conn& c, int ret) {
+  const int err = SSL_get_error(c.ssl, ret);
+  short events = 0;
+  if (err == SSL_ERROR_WANT_WRITE) {
+    events = POLLOUT;
+  } else if (err == SSL_ERROR_WANT_READ) {
+    events = POLLIN;
+  } else {
+    return false;
+  }
+  pollfd p{.fd = c.fd, .events = events, .revents = 0};
+  return ::poll(&p, 1, -1) > 0 && !g_stop;
+}
+
+bool write_all(Conn& c, const char* data, std::size_t len) {
+  if (!c.ssl) {
+    return send_all(c.fd, data, len);
+  }
+  while (len > 0) {
+    const int n = SSL_write(c.ssl, data, static_cast<int>(len));
+    if (n > 0) {
+      data += n;
+      len -= static_cast<std::size_t>(n);
+    } else if (!wait_ssl(c, n)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Blocking read, used only during the upgrade handshake.
+ssize_t read_some(Conn& c, char* buf, std::size_t len) {
+  if (!c.ssl) {
+    return ::recv(c.fd, buf, len, 0);
+  }
+  while (true) {
+    const int n = SSL_read(c.ssl, buf, static_cast<int>(len));
+    if (n > 0) {
+      return n;
+    }
+    if (!wait_ssl(c, n)) {
+      return -1;
+    }
+  }
+}
+
+// Self-signed P-256 certificate for "localhost", valid for a day.
+SSL_CTX* make_server_ctx() {
+  SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+  EVP_PKEY* key = EVP_EC_gen("P-256");
+  X509* cert = X509_new();
+  if (!ctx || !key || !cert) {
+    return nullptr;
+  }
+  ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+  X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(cert), 24 * 3600);
+  X509_set_pubkey(cert, key);
+  X509_NAME* name = X509_get_subject_name(cert);
+  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+  X509_set_issuer_name(cert, name);
+  if (X509_sign(cert, key, EVP_sha256()) == 0 || SSL_CTX_use_certificate(ctx, cert) != 1 ||
+      SSL_CTX_use_PrivateKey(ctx, key) != 1) {
+    ERR_print_errors_fp(stderr);
+    return nullptr;
+  }
+  X509_free(cert);
+  EVP_PKEY_free(key);
+  return ctx;
+}
+
 std::string websocket_accept(std::string_view key) {
   static constexpr std::string_view kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
   std::string input(key);
@@ -122,11 +226,11 @@ std::string websocket_accept(std::string_view key) {
 }
 
 // Reads the HTTP upgrade request and answers 101. Returns false on error.
-bool handshake(int fd) {
+bool handshake(Conn& c) {
   std::string req;
   char buf[4096];
   while (req.find("\r\n\r\n") == std::string::npos) {
-    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    ssize_t n = read_some(c, buf, sizeof(buf));
     if (n <= 0) {
       return false;
     }
@@ -162,28 +266,36 @@ bool handshake(int fd) {
       "Connection: Upgrade\r\n"
       "Sec-WebSocket-Accept: " +
       websocket_accept(key) + "\r\n\r\n";
-  return send_all(fd, resp.data(), resp.size());
+  return write_all(c, resp.data(), resp.size());
 }
 
-struct Client {
-  int fd;
-  std::string rx;  // bytes received but not yet parsed into whole frames
-};
-
 // Unmasked server-to-client control frame (payload <= 125 bytes).
-bool send_control(int fd, unsigned char opcode, std::string_view payload) {
+bool send_control(Conn& c, unsigned char opcode, std::string_view payload) {
   std::string out;
   out.push_back(static_cast<char>(0x80 | opcode));
   out.push_back(static_cast<char>(payload.size()));
   out.append(payload);
-  return send_all(fd, out.data(), out.size());
+  return write_all(c, out.data(), out.size());
 }
 
 // Reads whatever the client sent without blocking and answers control frames.
 // Returns false once the client is gone or has sent a close frame.
-bool service_client(Client& c) {
+bool service_client(Conn& c) {
   char buf[4096];
-  while (true) {
+  while (c.ssl) {
+    // The TLS socket is non-blocking after the handshake.
+    const int n = SSL_read(c.ssl, buf, sizeof(buf));
+    if (n > 0) {
+      c.rx.append(buf, static_cast<std::size_t>(n));
+      continue;
+    }
+    const int err = SSL_get_error(c.ssl, n);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      break;
+    }
+    return false;  // closed or failed
+  }
+  while (!c.ssl) {
     ssize_t n = ::recv(c.fd, buf, sizeof(buf), MSG_DONTWAIT);
     if (n > 0) {
       c.rx.append(buf, static_cast<std::size_t>(n));
@@ -245,11 +357,11 @@ bool service_client(Client& c) {
     pos += header + static_cast<std::size_t>(len);
 
     if (opcode == 0x9) {  // ping
-      if (!send_control(c.fd, 0xA, payload)) {
+      if (!send_control(c, 0xA, payload)) {
         return false;
       }
     } else if (opcode == 0x8) {  // close: echo the status code, then drop
-      send_control(c.fd, 0x8, std::string_view(payload).substr(0, 2));
+      send_control(c, 0x8, std::string_view(payload).substr(0, 2));
       return false;
     }
   }
@@ -308,7 +420,16 @@ int main(int argc, const char* const argv[]) {
       opt.port, opt.connections, opt.rate, opt.payload, opt.burst);
   std::fflush(stdout);
 
-  std::vector<Client> clients;
+  SSL_CTX* ssl_ctx = nullptr;
+  if (opt.secure) {
+    ssl_ctx = make_server_ctx();
+    if (!ssl_ctx) {
+      std::fprintf(stderr, "failed to set up TLS\n");
+      return EXIT_FAILURE;
+    }
+  }
+
+  std::vector<Conn> clients;
   while (clients.size() < opt.connections) {
     int fd = ::accept(listener, nullptr, nullptr);
     if (fd < 0 && g_stop) {
@@ -319,12 +440,28 @@ int main(int argc, const char* const argv[]) {
       continue;
     }
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    if (!handshake(fd)) {
+    Conn c{.fd = fd, .ssl = nullptr, .rx = {}};
+    if (ssl_ctx) {
+      c.ssl = SSL_new(ssl_ctx);
+      SSL_set_fd(c.ssl, fd);
+      if (SSL_accept(c.ssl) != 1) {
+        std::fprintf(stderr, "TLS handshake failed\n");
+        ERR_print_errors_fp(stderr);
+        close_conn(c);
+        continue;
+      }
+    }
+    if (!handshake(c)) {
       std::fprintf(stderr, "handshake failed\n");
-      ::close(fd);
+      close_conn(c);
       continue;
     }
-    clients.push_back(Client{.fd = fd, .rx = {}});
+    if (c.ssl) {
+      // Lets service_client() poll with SSL_read; write_all() waits on WANT_WRITE.
+      ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+      std::printf("push_server: TLS %s %s\n", SSL_get_version(c.ssl), SSL_get_cipher_name(c.ssl));
+    }
+    clients.push_back(std::move(c));
     std::printf("push_server: client %zu/%zu connected\n", clients.size(), opt.connections);
     std::fflush(stdout);
   }
@@ -342,7 +479,7 @@ int main(int argc, const char* const argv[]) {
   std::uint64_t next_service_ns = 0;
   auto drop = [&](std::size_t i, const char* why) {
     std::printf("push_server: client %s\n", why);
-    ::close(clients[i].fd);
+    close_conn(clients[i]);
     clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
   };
   auto service_all = [&](std::uint64_t now) {
@@ -387,7 +524,7 @@ int main(int argc, const char* const argv[]) {
     for (std::size_t i = 0; i < clients.size();) {
       bool ok = true;
       for (unsigned int b = 0; b < opt.burst && ok; ++b) {
-        ok = send_all(clients[i].fd, frame.data(), frame.size());
+        ok = write_all(clients[i], frame.data(), frame.size());
       }
       if (!ok) {
         drop(i, "disconnected");
@@ -399,9 +536,10 @@ int main(int argc, const char* const argv[]) {
 
   std::printf("push_server: done, ticks %lu, late ticks %lu\n", static_cast<unsigned long>(ticks_sent),
               static_cast<unsigned long>(late_ticks));
-  for (const auto& c : clients) {
-    ::close(c.fd);
+  for (auto& c : clients) {
+    close_conn(c);
   }
+  SSL_CTX_free(ssl_ctx);
   ::close(listener);
   return EXIT_SUCCESS;
 }

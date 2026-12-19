@@ -2,9 +2,12 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detail/chrono.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +15,7 @@
 #include <locale>
 #include <optional>
 #include <string>
+#include <type_traits>
 
 #include "common/cmd.h"
 #include "common/latency.h"
@@ -20,6 +24,7 @@ namespace beast = boost::beast;  // from <boost/beast.hpp>
 namespace websocket = beast::websocket;  // from <boost/beast/websocket.hpp>
 namespace net = boost::asio;  // from <boost/asio.hpp>
 using tcp = boost::asio::ip::tcp;  // from <boost/asio/ip/tcp.hpp>
+namespace ssl = boost::asio::ssl;
 
 namespace {
 
@@ -32,13 +37,24 @@ struct BenchData {
   bench::LatencyRecorder* latency = nullptr;  // set in push mode
 };
 
+// Secure = wss: the WebSocket runs over an ssl::stream.
+template <bool Secure>
+auto make_stream(const net::any_io_executor& executor, ssl::context& ctx) {
+  if constexpr (Secure) {
+    return websocket::stream<ssl::stream<beast::tcp_stream>>(executor, ctx);
+  } else {
+    return websocket::stream<beast::tcp_stream>(executor);
+  }
+}
+
 // Start the asynchronous operation
-net::awaitable<void> run_client(BenchData* bench_data) {
+template <bool Secure>
+net::awaitable<void> run_client(BenchData* bench_data, ssl::context& ssl_ctx) {
   auto executor = co_await net::this_coro::executor;
 
   beast::flat_buffer buffer;
 
-  websocket::stream<beast::tcp_stream> ws(executor);
+  auto ws = make_stream<Secure>(executor, ssl_ctx);
 
   // Set a timeout on the operation
   beast::get_lowest_layer(ws).expires_after(std::chrono::seconds(30));
@@ -47,6 +63,12 @@ net::awaitable<void> run_client(BenchData* bench_data) {
 
   // Make the connection on the IP address we get from a lookup
   co_await beast::get_lowest_layer(ws).async_connect(endpoint);
+
+  if constexpr (Secure) {
+    // SNI, as a real exchange endpoint would need.
+    SSL_set_tlsext_host_name(ws.next_layer().native_handle(), bench_data->host.c_str());
+    co_await ws.next_layer().async_handshake(ssl::stream_base::client);
+  }
 
   beast::get_lowest_layer(ws).expires_never();
 
@@ -108,8 +130,13 @@ void run(const CmdOpt& cmd) {
     bench_data.latency = &latency.emplace("beast_coro", cmd);
   }
 
+  // Bench only: the push server uses a throwaway self-signed certificate.
+  ssl::context ssl_ctx(ssl::context::tls_client);
+  ssl_ctx.set_verify_mode(ssl::verify_none);
+
   for (int i = 0; i < cmd.connections; ++i) {
-    net::co_spawn(ioc, run_client(&bench_data), [&bench_data](std::exception_ptr e) {
+    auto client = cmd.secure ? run_client<true>(&bench_data, ssl_ctx) : run_client<false>(&bench_data, ssl_ctx);
+    net::co_spawn(ioc, std::move(client), [&bench_data](std::exception_ptr e) {
       if (!e) {
         return;
       }

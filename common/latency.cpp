@@ -1,10 +1,15 @@
 #include "common/latency.h"
 
 #include <hdr/hdr_histogram.h>
+#include <linux/tcp.h>  // tcp_info with the segment counters; glibc's lacks them
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <time.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -132,6 +137,39 @@ void LatencyRecorder::record(std::uint64_t sent_ns, std::size_t payload_bytes, s
   }
 }
 
+void LatencyRecorder::set_quickack(int fd, bool on) {
+  // Not sticky: the kernel falls back to its own heuristics, so this is repeated per message.
+  const int value = on ? 1 : 0;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &value, sizeof(value));
+}
+
+void LatencyRecorder::remember(int fd) {
+  last_fd_ = fd;
+  if (std::find(fds_.begin(), fds_.end(), fd) == fds_.end()) {
+    fds_.push_back(fd);
+  }
+}
+
+void LatencyRecorder::print_acks() const {
+  // Whole connection, warmup included. Pure ACKs = segments sent without data.
+  std::uint64_t acks = 0;
+  std::uint64_t data_in = 0;
+  for (const int fd : fds_) {
+    tcp_info info{};
+    socklen_t len = sizeof(info);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0 ||
+        len < offsetof(tcp_info, tcpi_data_segs_out) + sizeof(info.tcpi_data_segs_out)) {
+      continue;  // already closed
+    }
+    acks += info.tcpi_segs_out - info.tcpi_data_segs_out;
+    data_in += info.tcpi_data_segs_in;
+  }
+  if (data_in != 0) {
+    std::printf("[%s] tcp acks_sent=%" PRIu64 " data_segs_in=%" PRIu64 " acks_per_seg=%.2f\n", name_.c_str(), acks,
+                data_in, static_cast<double>(acks) / static_cast<double>(data_in));
+  }
+}
+
 void LatencyRecorder::report_interval(std::uint64_t now) {
   const double secs =
       static_cast<double>(now - (next_report_ns_ - opt_.interval * kNsPerSec)) / static_cast<double>(kNsPerSec);
@@ -173,6 +211,7 @@ void LatencyRecorder::abort_run(const char* why) {
 
 void LatencyRecorder::finish(int exit_code) {
   print_percentiles("total", name_, total_hist_);
+  print_acks();
   if (malformed_ != 0 || negative_ != 0) {
     std::printf("[%s] malformed=%" PRIu64 " negative=%" PRIu64 "\n", name_.c_str(), malformed_, negative_);
   }

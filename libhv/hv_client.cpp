@@ -30,6 +30,7 @@ int init_client(WebSocketClient& ws, BenchData& config) {
   ws.onmessage = [&](const std::string& msg) {
     if (config.latency) {
       config.latency->on_message(msg);
+      config.latency->after_message(ws.channel->fd());
       return;
     }
     ++config.responses;

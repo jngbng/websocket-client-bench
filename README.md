@@ -169,6 +169,25 @@ $ TRANSPORTS="ws wss" ./scripts/run_push.sh   # ws와 wss를 같이 돌린다
 
 wss 실행은 `<클라이언트>-wss-<모드>-r<n>`으로 저장되어 `summarize.py` 표에 `beast-wss`처럼 별도 행으로 나온다. libhv는 CPM으로 받을 때 `WITH_OPENSSL`을 켜서 빌드한다(이 옵션을 바꾼 뒤에는 build 폴더를 새로 만드는 것이 안전하다).
 
+### ACK 방식 (`--tcp-ack`)
+
+클라이언트 커널이 받은 데이터에 언제 ACK를 보내는지도 수신 지연에 영향을 준다. 이 시점은 메시지 크기와 라이브러리가 소켓을 읽는 방식에 따라 달라져서, 그대로 두면 라이브러리 비교에 섞인다. 예를 들어 512B ws에서 Beast는 메시지마다 ACK를 보내지만, wss에서는 2개마다 보내서 TLS를 쓰는 wss가 오히려 빠르게 나온다. `--tcp-ack`는 모든 클라이언트의 ACK 방식을 맞춘다.
+
+| `--tcp-ack` | 동작 |
+| --- | --- |
+| `default` | 커널에 맡긴다 |
+| `quick` | 메시지마다 `TCP_QUICKACK=1`을 설정해 바로 ACK를 보낸다 |
+| `delayed` | 메시지마다 `TCP_QUICKACK=0`을 설정해 ACK를 미룬다 |
+
+```
+$ taskset -c 4 ./build/boost_beast/beast_client --mode push --connections 1 --tcp-ack delayed
+$ ACK_MODES="quick delayed" TRANSPORTS="ws wss" POLL_MODES=busy ./scripts/run_push.sh
+```
+
+지연을 기록한 뒤에 설정하므로 설정 비용은 그 메시지의 지연에 들어가지 않는다. 설정이 실제로 먹혔는지는 로그의 `acks_per_seg`와 `summarize.py`의 `ACKs/seg` 열(받은 데이터 세그먼트당 보낸 ACK 수)로 확인한다. push 모드에만 적용된다.
+
+loopback에서는 ACK 처리도 같은 컴퓨터의 CPU를 쓰므로, 여기서 본 차이가 실제 네트워크에서도 그대로 나온다고 볼 수는 없다.
+
 ### 코어 격리
 
 다른 프로세스가 측정 코어에 올라오면 꼬리 지연이 튄다. 재부팅 없이 systemd cgroup으로 일반 작업을 다른 코어로 몰아낼 수 있다(재부팅하면 원래대로 돌아온다):

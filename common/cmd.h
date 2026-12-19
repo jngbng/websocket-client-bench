@@ -11,6 +11,13 @@ enum class BenchMode {
   push,
 };
 
+// When the client's kernel acknowledges received data (push mode).
+enum class AckMode {
+  kernel,  // leave it to Linux: depends on message size and how the library reads
+  quick,  // TCP_QUICKACK=1 after every message
+  delayed,  // TCP_QUICKACK=0 after every message
+};
+
 struct CmdOpt {
   std::string host;
   uint16_t port;
@@ -24,6 +31,7 @@ struct CmdOpt {
   unsigned int duration;  // push mode: seconds measured after warmup, 0 = forever
   std::string hgrm_path;  // push mode: write the total histogram here
   bool busy_poll;  // spin on a non-blocking event-loop poll instead of sleeping in epoll
+  AckMode ack;
 };
 
 std::optional<CmdOpt> parse_opt(int argc, const char* const argv[]);

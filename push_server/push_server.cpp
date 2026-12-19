@@ -14,6 +14,7 @@
 #include <netinet/tcp.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -32,6 +33,12 @@
 #include "common/latency.h"
 
 namespace {
+
+volatile sig_atomic_t g_stop = 0;
+
+void on_signal(int) {
+  g_stop = 1;
+}
 
 struct Options {
   uint16_t port;
@@ -90,7 +97,7 @@ bool send_all(int fd, const char* data, std::size_t len) {
   while (len > 0) {
     ssize_t n = ::send(fd, data, len, MSG_NOSIGNAL);
     if (n < 0) {
-      if (errno == EINTR) {
+      if (errno == EINTR && !g_stop) {
         continue;
       }
       return false;
@@ -185,6 +192,12 @@ int main(int argc, const char* const argv[]) {
     return EXIT_FAILURE;
   }
 
+  // Stop the send loop on SIGINT/SIGTERM so the summary (late ticks) is still printed.
+  struct sigaction sa {};
+  sa.sa_handler = on_signal;
+  ::sigaction(SIGINT, &sa, nullptr);
+  ::sigaction(SIGTERM, &sa, nullptr);
+
   int listener = ::socket(AF_INET, SOCK_STREAM, 0);
   int one = 1;
   ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -204,6 +217,9 @@ int main(int argc, const char* const argv[]) {
   std::vector<int> clients;
   while (clients.size() < opt.connections) {
     int fd = ::accept(listener, nullptr, nullptr);
+    if (fd < 0 && g_stop) {
+      return EXIT_FAILURE;
+    }
     if (fd < 0) {
       std::perror("accept");
       continue;
@@ -226,11 +242,12 @@ int main(int argc, const char* const argv[]) {
   const std::uint64_t period_ns = 1'000'000'000ull * opt.burst / opt.rate;
   const std::uint64_t start_ns = bench::now_ns() + 100'000'000ull;  // let clients settle
   const std::uint64_t end_ns = opt.duration == 0 ? 0 : start_ns + opt.duration * 1'000'000'000ull;
-  std::uint64_t late_ticks = 0;
+  std::uint64_t late_ticks = 0;  // ticks that started more than one period late
+  std::uint64_t ticks_sent = 0;
   std::printf("push_server: sending, tick every %lu ns\n", static_cast<unsigned long>(period_ns));
   std::fflush(stdout);
 
-  for (std::uint64_t tick = 0; !clients.empty(); ++tick) {
+  for (std::uint64_t tick = 0; !clients.empty() && !g_stop; ++tick) {
     const std::uint64_t scheduled = start_ns + tick * period_ns;
     if (end_ns != 0 && scheduled >= end_ns) {
       break;
@@ -239,12 +256,13 @@ int main(int argc, const char* const argv[]) {
     if (now > scheduled + period_ns) {
       ++late_ticks;
     }
-    while (now < scheduled) {
+    while (now < scheduled && !g_stop) {
       now = bench::now_ns();
     }
 
     // The stamp is the schedule, not `now`: if we fall behind, clients see it.
     bench::encode_timestamp(stamp, scheduled);
+    ++ticks_sent;
     for (std::size_t i = 0; i < clients.size();) {
       bool ok = true;
       for (unsigned int b = 0; b < opt.burst && ok; ++b) {
@@ -260,7 +278,8 @@ int main(int argc, const char* const argv[]) {
     }
   }
 
-  std::printf("push_server: done, late ticks %lu\n", static_cast<unsigned long>(late_ticks));
+  std::printf("push_server: done, ticks %lu, late ticks %lu\n", static_cast<unsigned long>(ticks_sent),
+              static_cast<unsigned long>(late_ticks));
   for (int fd : clients) {
     ::close(fd);
   }

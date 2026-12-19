@@ -75,11 +75,18 @@ for rep in $(seq 1 "$REPEAT"); do
     fi
     "${client[@]}" >"$OUT/$tag.log" 2>&1 || echo "  client exited with $?"
 
+    # The server stops by itself once the client disconnects; signal it only if it lingers.
+    # Either way it prints "done, ticks N, late ticks M" before exiting.
+    for _ in $(seq 1 20); do
+      kill -0 "$SERVER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
 
     grep -h "total" "$OUT/$tag.log" | tee -a "$OUT/summary.txt" || echo "  no summary, see $OUT/$tag.log"
+    grep -h "late ticks" "$OUT/$tag.server.log" | sed "s/^/[$tag] /" | tee -a "$OUT/summary.txt" || true
   done
 done
 

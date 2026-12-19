@@ -1,6 +1,5 @@
 #include <boost/asio/detail/chrono.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <chrono>
@@ -34,7 +33,9 @@ class ws_client {
  public:
   // Resolver and socket require an io_context
   explicit ws_client(net::io_context& ioc, BenchData* bench_data)
-      : ws_(net::make_strand(ioc)), bench_data_(bench_data) {
+      : ws_(ioc.get_executor()), bench_data_(bench_data) {
+    // Exchanges stream TEXT frames; use the same opcode in every client.
+    ws_.text(true);
   }
 
   // Start the asynchronous operation
@@ -91,6 +92,9 @@ class ws_client {
 
     ++bench_data_->responses;
     bench_data_->response_bytes += bytes_transferred;
+
+    // async_read appends to the dynamic buffer; drop the message so the buffer is reused.
+    buffer_.consume(buffer_.size());
 
     start_send();
   }

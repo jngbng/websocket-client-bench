@@ -82,7 +82,7 @@ void init_text_request(int size, BenchmarkConfig* config) {
   if (size <= 125) {
     config->web_socket_request_size = size + 6;
     config->web_socket_request = malloc(config->web_socket_request_size);
-    config->web_socket_request[0] = 130;  // FIN + opcode 1 (text)
+    config->web_socket_request[0] = 129;  // FIN + opcode 1 (text)
     config->web_socket_request[1] = 128 | size;  // Mask bit + length
     config->web_socket_request[2] = 1;
     config->web_socket_request[3] = 2;
@@ -92,7 +92,7 @@ void init_text_request(int size, BenchmarkConfig* config) {
   } else if (size <= 65535) {
     config->web_socket_request_size = size + 8;
     config->web_socket_request = malloc(config->web_socket_request_size);
-    config->web_socket_request[0] = 130;
+    config->web_socket_request[0] = 129;
     config->web_socket_request[1] = 128 | 126;
     uint16_t len = htobe16(size);
     memcpy(&config->web_socket_request[2], &len, 2);
@@ -104,7 +104,7 @@ void init_text_request(int size, BenchmarkConfig* config) {
   } else {
     config->web_socket_request_size = size + 14;
     config->web_socket_request = malloc(config->web_socket_request_size);
-    config->web_socket_request[0] = 130;
+    config->web_socket_request[0] = 129;
     config->web_socket_request[1] = 128 | 127;
     uint64_t len = htobe64(size);
     memcpy(&config->web_socket_request[2], &len, 8);
@@ -252,8 +252,9 @@ struct us_socket_t* on_http_socket_data(struct us_socket_t* s, char* data, int l
   SocketState* state = (SocketState*)us_socket_ext(config.SSL, s);
   if (state->is_upgraded) {
     state->outstanding_bytes -= length;
-    response_bytes += length;
     if (state->outstanding_bytes == 0) {
+      // Count payload bytes only, as the other clients do.
+      response_bytes += config.payload_size;
       state->offset =
           us_socket_write(config.SSL, s, (char*)config.web_socket_request, config.web_socket_request_size, 0);
       state->outstanding_bytes = config.web_socket_request_response_size - 4;

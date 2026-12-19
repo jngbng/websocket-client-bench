@@ -5,7 +5,9 @@
 // 20 bytes of every payload carry the scheduled send time (CLOCK_MONOTONIC ns,
 // see common/latency.h); the rest is filler. Frames are built in place and
 // written with blocking send(), so the server does almost no work per message
-// and should not be the bottleneck. Client frames (pings, close) are ignored.
+// and should not be the bottleneck. About once a millisecond it reads what the
+// clients sent: pings get a pong (libhv drops the connection after ~12 s
+// without one), a close frame ends that client, anything else is ignored.
 //
 // Run it pinned to its own physical core: the sender busy-waits between ticks.
 
@@ -163,6 +165,98 @@ bool handshake(int fd) {
   return send_all(fd, resp.data(), resp.size());
 }
 
+struct Client {
+  int fd;
+  std::string rx;  // bytes received but not yet parsed into whole frames
+};
+
+// Unmasked server-to-client control frame (payload <= 125 bytes).
+bool send_control(int fd, unsigned char opcode, std::string_view payload) {
+  std::string out;
+  out.push_back(static_cast<char>(0x80 | opcode));
+  out.push_back(static_cast<char>(payload.size()));
+  out.append(payload);
+  return send_all(fd, out.data(), out.size());
+}
+
+// Reads whatever the client sent without blocking and answers control frames.
+// Returns false once the client is gone or has sent a close frame.
+bool service_client(Client& c) {
+  char buf[4096];
+  while (true) {
+    ssize_t n = ::recv(c.fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n > 0) {
+      c.rx.append(buf, static_cast<std::size_t>(n));
+      continue;
+    }
+    if (n == 0) {
+      return false;  // peer closed
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+
+  std::size_t pos = 0;
+  while (true) {
+    const auto* p = reinterpret_cast<const unsigned char*>(c.rx.data()) + pos;
+    const std::size_t avail = c.rx.size() - pos;
+    if (avail < 2) {
+      break;
+    }
+    const unsigned char opcode = p[0] & 0x0f;
+    const bool masked = (p[1] & 0x80) != 0;
+    std::uint64_t len = p[1] & 0x7f;
+    std::size_t header = 2;
+    if (len == 126) {
+      if (avail < 4) {
+        break;
+      }
+      len = (static_cast<std::uint64_t>(p[2]) << 8) | p[3];
+      header = 4;
+    } else if (len == 127) {
+      if (avail < 10) {
+        break;
+      }
+      len = 0;
+      for (int i = 0; i < 8; ++i) {
+        len = (len << 8) | p[2 + i];
+      }
+      header = 10;
+    }
+    const std::size_t mask_at = header;
+    if (masked) {
+      header += 4;
+    }
+    if (avail < header + len) {
+      break;
+    }
+
+    std::string payload(reinterpret_cast<const char*>(p) + header, static_cast<std::size_t>(len));
+    if (masked) {
+      for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>(payload[i] ^ p[mask_at + (i % 4)]);
+      }
+    }
+    pos += header + static_cast<std::size_t>(len);
+
+    if (opcode == 0x9) {  // ping
+      if (!send_control(c.fd, 0xA, payload)) {
+        return false;
+      }
+    } else if (opcode == 0x8) {  // close: echo the status code, then drop
+      send_control(c.fd, 0x8, std::string_view(payload).substr(0, 2));
+      return false;
+    }
+  }
+  c.rx.erase(0, pos);
+  return true;
+}
+
 // Unmasked server-to-client TEXT frame: header + payload.
 std::vector<char> make_frame(std::size_t payload, std::size_t& payload_offset) {
   std::vector<char> frame;
@@ -214,7 +308,7 @@ int main(int argc, const char* const argv[]) {
       opt.port, opt.connections, opt.rate, opt.payload, opt.burst);
   std::fflush(stdout);
 
-  std::vector<int> clients;
+  std::vector<Client> clients;
   while (clients.size() < opt.connections) {
     int fd = ::accept(listener, nullptr, nullptr);
     if (fd < 0 && g_stop) {
@@ -230,7 +324,7 @@ int main(int argc, const char* const argv[]) {
       ::close(fd);
       continue;
     }
-    clients.push_back(fd);
+    clients.push_back(Client{.fd = fd, .rx = {}});
     std::printf("push_server: client %zu/%zu connected\n", clients.size(), opt.connections);
     std::fflush(stdout);
   }
@@ -244,6 +338,23 @@ int main(int argc, const char* const argv[]) {
   const std::uint64_t end_ns = opt.duration == 0 ? 0 : start_ns + opt.duration * 1'000'000'000ull;
   std::uint64_t late_ticks = 0;  // ticks that started more than one period late
   std::uint64_t ticks_sent = 0;
+  constexpr std::uint64_t kServiceEveryNs = 1'000'000;  // read client frames ~1 kHz
+  std::uint64_t next_service_ns = 0;
+  auto drop = [&](std::size_t i, const char* why) {
+    std::printf("push_server: client %s\n", why);
+    ::close(clients[i].fd);
+    clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
+  };
+  auto service_all = [&](std::uint64_t now) {
+    next_service_ns = now + kServiceEveryNs;
+    for (std::size_t i = 0; i < clients.size();) {
+      if (!service_client(clients[i])) {
+        drop(i, "closed");
+        continue;
+      }
+      ++i;
+    }
+  };
   std::printf("push_server: sending, tick every %lu ns\n", static_cast<unsigned long>(period_ns));
   std::fflush(stdout);
 
@@ -256,8 +367,17 @@ int main(int argc, const char* const argv[]) {
     if (now > scheduled + period_ns) {
       ++late_ticks;
     }
+    if (now >= next_service_ns) {
+      service_all(now);
+    }
     while (now < scheduled && !g_stop) {
       now = bench::now_ns();
+      if (now >= next_service_ns) {
+        service_all(now);
+      }
+    }
+    if (clients.empty()) {
+      break;
     }
 
     // The stamp is the schedule, not `now`: if we fall behind, clients see it.
@@ -266,12 +386,10 @@ int main(int argc, const char* const argv[]) {
     for (std::size_t i = 0; i < clients.size();) {
       bool ok = true;
       for (unsigned int b = 0; b < opt.burst && ok; ++b) {
-        ok = send_all(clients[i], frame.data(), frame.size());
+        ok = send_all(clients[i].fd, frame.data(), frame.size());
       }
       if (!ok) {
-        std::printf("push_server: client disconnected\n");
-        ::close(clients[i]);
-        clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
+        drop(i, "disconnected");
         continue;
       }
       ++i;
@@ -280,8 +398,8 @@ int main(int argc, const char* const argv[]) {
 
   std::printf("push_server: done, ticks %lu, late ticks %lu\n", static_cast<unsigned long>(ticks_sent),
               static_cast<unsigned long>(late_ticks));
-  for (int fd : clients) {
-    ::close(fd);
+  for (const auto& c : clients) {
+    ::close(c.fd);
   }
   ::close(listener);
   return EXIT_SUCCESS;

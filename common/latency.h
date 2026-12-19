@@ -9,10 +9,12 @@
 // rather than the actual one, a stalled sender or receiver shows up as latency
 // instead of disappearing (no coordinated omission).
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "common/cmd.h"
 
@@ -55,7 +57,8 @@ class LatencyRecorder {
 
  private:
   void report_interval(std::uint64_t now);
-  [[noreturn]] void finish();
+  [[noreturn]] void finish(int exit_code = 0);
+  void watchdog();
 
   std::string name_;
   const CmdOpt& opt_;
@@ -69,6 +72,12 @@ class LatencyRecorder {
   std::uint64_t interval_bytes_ = 0;
   std::uint64_t malformed_ = 0;
   std::uint64_t negative_ = 0;
+
+  // A lost connection must not hang the run: the watchdog thread ends the
+  // process if no message arrives for a while (libraries may reconnect forever).
+  std::atomic<std::uint64_t> last_recv_ns_{0};
+  std::uint64_t created_ns_ = 0;
+  std::thread watchdog_;
 };
 
 }  // namespace bench

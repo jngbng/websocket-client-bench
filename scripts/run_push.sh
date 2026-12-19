@@ -80,7 +80,8 @@ for rep in $(seq 1 "$REPEAT"); do
     SERVER_PID=$!
     sleep 0.3
 
-    client=(taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"
+    # The client exits on its own (or after a 5 s stall); timeout is the last resort.
+    client=(timeout $((WARMUP + DURATION + 60)) taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"
       --payload "$PAYLOAD" --warmup "$WARMUP" --duration "$DURATION" --hgrm "$OUT/$tag.hgrm" "${extra[@]}")
     if [[ $PERF == 1 ]]; then
       client=(perf stat -e task-clock,cycles,instructions,cache-misses,context-switches -o "$OUT/$tag.perf" "${client[@]}")

@@ -3,7 +3,6 @@
 #include <boost/asio/detail/chrono.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <chrono>
@@ -53,12 +52,18 @@ net::awaitable<void> run_client(BenchData* bench_data) {
 
   co_await ws.async_handshake(host, "/");
 
+  // Exchanges stream TEXT frames; use the same opcode in every client.
+  ws.text(true);
+
   while (true) {
     co_await ws.async_write(net::buffer(bench_data->request_data));
     auto bytes_transferred = co_await ws.async_read(buffer);
 
     ++bench_data->responses;
     bench_data->response_bytes += bytes_transferred;
+
+    // async_read appends to the dynamic buffer; drop the message so the buffer is reused.
+    buffer.consume(buffer.size());
   }
 }
 

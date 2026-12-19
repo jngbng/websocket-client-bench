@@ -10,6 +10,8 @@ libwebsocket의 benchmark를 참고했다. 샘플 웹소켓 서버를 두고, �
 
 밴치마크 스킬이 부족해서 수치는 실험마다 편차가 커서 큰 의미가 없었다.
 
+> 아래 표는 측정 코드 버그 수정 전 수치다. Beast 클라이언트가 수신 버퍼를 비우지 않았고, 클라이언트마다 opcode(TEXT/BINARY)와 바이트 집계 방식이 달랐다. 수정 후 다시 측정해야 한다.
+
 `uwebsocket`, `libhv`는 더 빠르게 측정되었고 `libwebsocket`은 `boost/beast`와 별 차이가 없었다.
 
 **CPU boost ON, RPS pinning OFF**

@@ -117,7 +117,8 @@ static int callback_client(struct lws* wsi, enum lws_callback_reasons reason, vo
 
     case LWS_CALLBACK_CLIENT_WRITEABLE: {
       // lwsl_user("LWS_CALLBACK_CLIENT_WRITEABLE\n");
-      // masking 때문에 깨져있다...
+      // lws masks the payload in place, so the buffer must be refilled before every write.
+      // This memset is the benchmark's cost, not the library's.
       size_t message_len = vhd->cmd_opt->payload_size_bytes;
       auto& buffer = pss->buffer;
       memset(buffer.payload, 'a', message_len);
@@ -135,11 +136,14 @@ static int callback_client(struct lws* wsi, enum lws_callback_reasons reason, vo
       //           lws_is_final_fragment(wsi),
       //           lws_frame_is_binary(wsi));
 
-      ++vhd->responses;
       vhd->response_bytes += len;
 
-      /* lwsl_hexdump_notice(in, len); */
-      lws_callback_on_writable(wsi);
+      // RECEIVE fires once per chunk, not per message. Count a response and send
+      // the next request only after the last chunk of the final fragment.
+      if (lws_is_final_fragment(wsi) && lws_remaining_packet_payload(wsi) == 0) {
+        ++vhd->responses;
+        lws_callback_on_writable(wsi);
+      }
       break;
 
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
@@ -188,6 +192,11 @@ void sigint_handler(int sig) {
 }
 
 int run(const CmdOpt& cmd) {
+  if (cmd.payload_size_bytes > sizeof(send_buffer::payload)) {
+    lwsl_err("payload %zu exceeds send buffer (%zu bytes)\n", cmd.payload_size_bytes, sizeof(send_buffer::payload));
+    return EXIT_FAILURE;
+  }
+
   lws_set_log_level(LLL_ERR | LLL_WARN | LLL_NOTICE | LLL_USER, NULL);
 
   struct lws_protocol_vhost_options pvo_cmd = {

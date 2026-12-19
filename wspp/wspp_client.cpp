@@ -32,7 +32,8 @@ using wss_client_no_verify =
 struct BenchData {
   int responses = 0;
   std::string_view url;
-  std::vector<std::uint8_t> request_data;
+  // Sent as TEXT, like exchange streams and the other clients.
+  std::string request_data;
 };
 
 template <typename Client>
@@ -45,7 +46,7 @@ int init_client(Client& client, BenchData& config) {
 
   client.on_message([&](wspp::message_view msg) {
     ++config.responses;
-    client.send(config.request_data);
+    client.send(std::string_view(config.request_data));
   });
 
   client.on_close([](wspp::close_event e) {
@@ -59,7 +60,7 @@ int init_client(Client& client, BenchData& config) {
 
   client.on_open([&] {
     std::cout << "client opened\n";
-    client.send(config.request_data);
+    client.send(std::string_view(config.request_data));
   });
 
   return EXIT_SUCCESS;
@@ -74,7 +75,7 @@ void run(const CmdOpt& cmd) {
   BenchData bench_data{
       .responses = 0,
       .url = url,
-      .request_data = std::vector<std::uint8_t>(cmd.payload_size_bytes, static_cast<std::uint8_t>('a')),
+      .request_data = std::string(cmd.payload_size_bytes, 'a'),
   };
 
   for (auto& client : clients) {

@@ -127,6 +127,16 @@ $ python3 scripts/summarize.py results/<시각> --runs   # 실행별 행도 함�
 
 `SERVER_CPU`(기본 2)와 `CLIENT_CPU`(기본 4)는 서로 다른 물리 코어여야 한다. Ryzen 5 5560U에서는 SMT 쌍이 (0,1) (2,3) … (10,11)이다(`lscpu -e`로 확인).
 
+### rawws (직접 만든 클라이언트)
+
+`rawws/rawws_client.cpp`는 WebSocket·이벤트 루프 라이브러리 없이 non-blocking 소켓, OpenSSL, 최소한의 프레임 파서만으로 만든 클라이언트다. 라이브러리를 걷어냈을 때 얼마나 남는지 보는 기준선이다.
+
+- 수신 버퍼 하나를 재사용하며 프레임을 제자리에서 파싱하고, 복사·할당 없이 view로 넘긴다
+- 읽을 수 있는 소켓은 EAGAIN까지 모두 읽은 뒤에 다시 기다린다
+- `--busy-poll`이면 non-blocking 읽기를 반복하고, 아니면 `epoll_wait`에서 잔다(TLS에 남은 레코드가 있으면 잠들지 않는다)
+- `TCP_NODELAY`를 켜고, `--tcp-ack`는 다른 클라이언트와 똑같이 적용한다
+- push 모드만 지원한다. TEXT/BINARY(조각 포함), ping→pong, close만 처리하고 permessage-deflate는 없다
+
 ### 서버 멈춤 추적
 
 서버가 밀리면 그 사이 모든 메시지가 늦게 찍혀 p99.99와 max가 서버 탓으로 부풀려진다. 서버는 종료할 때 `late ticks`(한 주기 이상 늦게 시작한 틱 수)와 함께, 송신 루프가 `--stall-us`(기본 500µs) 이상 멈춘 구간을 출력한다:

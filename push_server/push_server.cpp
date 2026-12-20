@@ -12,6 +12,10 @@
 // With --secure it speaks wss: TLS with a throwaway self-signed certificate
 // made at startup (clients must skip verification), one TLS record per frame.
 //
+// With --replay it sends a recorded stream (common/recording.h) instead of the
+// filler: the 20-byte stamp followed by the recorded message, at the recorded
+// times. Messages that arrived in one read go out in one write.
+//
 // Run it pinned to its own physical core: the sender busy-waits between ticks.
 
 #include <arpa/inet.h>
@@ -39,11 +43,14 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/latency.h"
+#include "common/recording.h"
 
 namespace {
 
@@ -61,6 +68,9 @@ struct Options {
   unsigned int burst;  // messages sent back to back per tick
   unsigned int duration;  // seconds, 0 = forever
   bool secure;  // wss
+  std::string replay;  // recording to send instead of fixed-size messages
+  double speed;  // replay speed, 2 = twice as fast
+  bool loop;  // start the recording over at its end
   unsigned int stall_us;  // report send-loop gaps at least this long, 0 = off
 };
 
@@ -100,6 +110,21 @@ bool parse(int argc, const char* const argv[], Options& opt) {
       .default_value(false)
       .implicit_value(true)
       .store_into(opt.secure);
+  program.add_argument("--replay")
+      .help("Send this recording (see recorder/) instead of --rate, --payload and --burst")
+      .metavar("FILE")
+      .default_value<std::string>("")
+      .store_into(opt.replay);
+  program.add_argument("--speed")
+      .help("[replay] Speed factor, 2 = twice as fast")
+      .default_value(1.0)
+      .scan<'g', double>()
+      .store_into(opt.speed);
+  program.add_argument("--loop")
+      .help("[replay] Start over at the end of the recording")
+      .default_value(false)
+      .implicit_value(true)
+      .store_into(opt.loop);
   program.add_argument("--stall-us")
       .help("Report send-loop gaps of at least this many µs at exit, 0 = off")
       .default_value(500u)
@@ -113,6 +138,10 @@ bool parse(int argc, const char* const argv[], Options& opt) {
   }
   if (opt.payload < bench::kTimestampDigits || opt.rate == 0 || opt.burst == 0) {
     std::cerr << "--payload must be >= " << bench::kTimestampDigits << ", --rate and --burst must be > 0\n";
+    return false;
+  }
+  if (!(opt.speed > 0)) {
+    std::cerr << "--speed must be > 0\n";
     return false;
   }
   return true;
@@ -462,10 +491,9 @@ bool service_client(Conn& c) {
   return true;
 }
 
-// Unmasked server-to-client TEXT frame: header + payload.
-std::vector<char> make_frame(std::size_t payload, std::size_t& payload_offset) {
-  std::vector<char> frame;
-  frame.push_back(static_cast<char>(0x81));  // FIN + TEXT
+// Appends the header of an unmasked, unfragmented frame.
+void append_header(std::vector<char>& frame, std::uint8_t opcode, std::size_t payload) {
+  frame.push_back(static_cast<char>(0x80 | opcode));
   if (payload <= 125) {
     frame.push_back(static_cast<char>(payload));
   } else if (payload <= 65535) {
@@ -478,10 +506,95 @@ std::vector<char> make_frame(std::size_t payload, std::size_t& payload_offset) {
       frame.push_back(static_cast<char>((static_cast<uint64_t>(payload) >> (i * 8)) & 0xff));
     }
   }
+}
+
+// Server-to-client TEXT frame: header + payload.
+std::vector<char> make_frame(std::size_t payload, std::size_t& payload_offset) {
+  std::vector<char> frame;
+  append_header(frame, 0x1, payload);
   payload_offset = frame.size();
   frame.resize(frame.size() + payload, 'a');
   return frame;
 }
+
+// A recording turned into ready-to-send frames, grouped by arrival time.
+class Replay {
+ public:
+  Replay(const std::string& path, double speed) {
+    std::uint64_t first_ns = 0;
+    std::uint64_t last_ns = 0;
+    bench::read_recording(path, [&](std::uint64_t recv_ns, std::uint8_t opcode, std::string_view payload) {
+      if (stamps_.empty()) {
+        first_ns = last_ns = recv_ns;
+      }
+      if (stamps_.empty() || recv_ns > last_ns) {
+        const auto offset = static_cast<double>(recv_ns - first_ns) / speed;
+        batches_.push_back(
+            {.offset_ns = static_cast<std::uint64_t>(offset), .begin = data_.size(), .first_stamp = stamps_.size()});
+        last_ns = recv_ns;
+      }
+      append_header(data_, opcode, bench::kTimestampDigits + payload.size());
+      stamps_.push_back(data_.size());
+      data_.resize(data_.size() + bench::kTimestampDigits, '0');
+      data_.insert(data_.end(), payload.begin(), payload.end());
+    });
+    if (batches_.empty()) {
+      throw std::runtime_error(path + " has no messages");
+    }
+    // Laps of a looped replay are 1 ms apart.
+    length_ns_ = batches_.back().offset_ns + 1'000'000;
+  }
+
+  std::size_t batches() const {
+    return batches_.size();
+  }
+  std::size_t messages() const {
+    return stamps_.size();
+  }
+  std::size_t messages(std::uint64_t tick) const {
+    return last_stamp(tick % batches_.size()) - batches_[tick % batches_.size()].first_stamp;
+  }
+  std::uint64_t length_ns() const {
+    return length_ns_;
+  }
+  std::uint64_t offset_ns(std::uint64_t tick) const {
+    return tick / batches_.size() * length_ns_ + batches_[tick % batches_.size()].offset_ns;
+  }
+
+  // Writes the timestamps of one batch and pulls it into the cache, so that a
+  // cold read of a large recording does not count as latency.
+  void prepare(std::uint64_t tick, std::uint64_t scheduled) {
+    const std::size_t i = tick % batches_.size();
+    for (std::size_t s = batches_[i].first_stamp; s < last_stamp(i); ++s) {
+      bench::encode_timestamp(data_.data() + stamps_[s], scheduled);
+    }
+    const std::string_view batch = frames(tick);
+    for (std::size_t k = 0; k < batch.size(); k += 64) {
+      __builtin_prefetch(batch.data() + k);
+    }
+  }
+  std::string_view frames(std::uint64_t tick) const {
+    const std::size_t i = tick % batches_.size();
+    const std::size_t end = i + 1 < batches_.size() ? batches_[i + 1].begin : data_.size();
+    return {data_.data() + batches_[i].begin, end - batches_[i].begin};
+  }
+
+ private:
+  struct Batch {
+    std::uint64_t offset_ns;  // from the start of the replay, speed applied
+    std::size_t begin;  // in data_
+    std::size_t first_stamp;  // in stamps_
+  };
+
+  std::size_t last_stamp(std::size_t i) const {
+    return i + 1 < batches_.size() ? batches_[i + 1].first_stamp : stamps_.size();
+  }
+
+  std::vector<char> data_;
+  std::vector<std::size_t> stamps_;  // where each message's timestamp goes in data_
+  std::vector<Batch> batches_;
+  std::uint64_t length_ns_ = 0;
+};
 
 }  // namespace
 
@@ -491,8 +604,18 @@ int main(int argc, const char* const argv[]) {
     return EXIT_FAILURE;
   }
 
+  std::optional<Replay> replay;
+  if (!opt.replay.empty()) {
+    try {
+      replay.emplace(opt.replay, opt.speed);
+    } catch (const std::exception& err) {
+      std::fprintf(stderr, "push_server: %s\n", err.what());
+      return EXIT_FAILURE;
+    }
+  }
+
   // Stop the send loop on SIGINT/SIGTERM so the summary (late ticks) is still printed.
-  struct sigaction sa {};
+  struct sigaction sa{};
   sa.sa_handler = on_signal;
   ::sigaction(SIGINT, &sa, nullptr);
   ::sigaction(SIGTERM, &sa, nullptr);
@@ -508,9 +631,16 @@ int main(int argc, const char* const argv[]) {
     std::perror("bind/listen");
     return EXIT_FAILURE;
   }
-  std::printf(
-      "push_server: port %u, waiting for %zu connection(s); rate %u msg/s per connection, payload %zu, burst %u\n",
-      opt.port, opt.connections, opt.rate, opt.payload, opt.burst);
+  if (replay) {
+    std::printf(
+        "push_server: port %u, waiting for %zu connection(s); replay %s at %gx: %zu messages in %zu writes, %.1f s%s\n",
+        opt.port, opt.connections, opt.replay.c_str(), opt.speed, replay->messages(), replay->batches(),
+        static_cast<double>(replay->length_ns()) / 1e9, opt.loop ? ", looped" : "");
+  } else {
+    std::printf(
+        "push_server: port %u, waiting for %zu connection(s); rate %u msg/s per connection, payload %zu, burst %u\n",
+        opt.port, opt.connections, opt.rate, opt.payload, opt.burst);
+  }
   std::fflush(stdout);
 
   SSL_CTX* ssl_ctx = nullptr;
@@ -566,8 +696,11 @@ int main(int argc, const char* const argv[]) {
   const std::uint64_t period_ns = 1'000'000'000ull * opt.burst / opt.rate;
   const std::uint64_t start_ns = bench::now_ns() + 100'000'000ull;  // let clients settle
   const std::uint64_t end_ns = opt.duration == 0 ? 0 : start_ns + opt.duration * 1'000'000'000ull;
-  std::uint64_t late_ticks = 0;  // ticks that started more than one period late
+  // A tick is late if it starts more than one period behind, in a replay more than 100 us.
+  const std::uint64_t late_ns = replay ? 100'000 : period_ns;
+  std::uint64_t late_ticks = 0;
   std::uint64_t ticks_sent = 0;
+  std::uint64_t messages_sent = 0;
   constexpr std::uint64_t kServiceEveryNs = 1'000'000;  // read client frames ~1 kHz
   std::uint64_t next_service_ns = 0;
   auto drop = [&](std::size_t i, const char* why) {
@@ -587,17 +720,25 @@ int main(int argc, const char* const argv[]) {
       ++i;
     }
   };
-  std::printf("push_server: sending, tick every %lu ns\n", static_cast<unsigned long>(period_ns));
+  if (replay) {
+    std::printf("push_server: sending the recording\n");
+    replay->prepare(0, start_ns);
+  } else {
+    std::printf("push_server: sending, tick every %lu ns\n", static_cast<unsigned long>(period_ns));
+  }
   std::fflush(stdout);
 
   for (std::uint64_t tick = 0; !clients.empty() && !g_stop; ++tick) {
-    const std::uint64_t scheduled = start_ns + tick * period_ns;
+    if (replay && !opt.loop && tick == replay->batches()) {
+      break;
+    }
+    const std::uint64_t scheduled = start_ns + (replay ? replay->offset_ns(tick) : tick * period_ns);
     if (end_ns != 0 && scheduled >= end_ns) {
       break;
     }
     std::uint64_t now = bench::now_ns();
     stalls.observe(now, "send");
-    if (now > scheduled + period_ns) {
+    if (now > scheduled + late_ns) {
       ++late_ticks;
     }
     if (now >= next_service_ns) {
@@ -620,12 +761,21 @@ int main(int argc, const char* const argv[]) {
     }
 
     // The stamp is the schedule, not `now`: if we fall behind, clients see it.
-    bench::encode_timestamp(stamp, scheduled);
+    // Replay batches were prepared ahead of time, below.
+    if (!replay) {
+      bench::encode_timestamp(stamp, scheduled);
+    }
     ++ticks_sent;
+    messages_sent += replay ? replay->messages(tick) : opt.burst;
     for (std::size_t i = 0; i < clients.size();) {
       bool ok = true;
-      for (unsigned int b = 0; b < opt.burst && ok; ++b) {
-        ok = write_all(clients[i], frame.data(), frame.size());
+      if (replay) {
+        const std::string_view frames = replay->frames(tick);
+        ok = write_all(clients[i], frames.data(), frames.size());
+      } else {
+        for (unsigned int b = 0; b < opt.burst && ok; ++b) {
+          ok = write_all(clients[i], frame.data(), frame.size());
+        }
       }
       if (!ok) {
         drop(i, "disconnected");
@@ -633,10 +783,13 @@ int main(int argc, const char* const argv[]) {
       }
       ++i;
     }
+    if (replay) {
+      replay->prepare(tick + 1, start_ns + replay->offset_ns(tick + 1));
+    }
   }
 
-  std::printf("push_server: done, ticks %lu, late ticks %lu\n", static_cast<unsigned long>(ticks_sent),
-              static_cast<unsigned long>(late_ticks));
+  std::printf("push_server: done, ticks %lu, late ticks %lu, messages %lu\n", static_cast<unsigned long>(ticks_sent),
+              static_cast<unsigned long>(late_ticks), static_cast<unsigned long>(messages_sent));
   stalls.report(start_ns);
   for (auto& c : clients) {
     close_conn(c);

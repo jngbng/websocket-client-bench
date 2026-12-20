@@ -27,4 +27,7 @@ test-data/
 
 # benchmark results
 /results/
+
+# recorded market data (recorder/)
+/recordings/
 __pycache__/

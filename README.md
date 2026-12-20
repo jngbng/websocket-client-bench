@@ -127,6 +127,26 @@ $ python3 scripts/summarize.py results/<시각> --runs   # 실행별 행도 함�
 
 `SERVER_CPU`(기본 2)와 `CLIENT_CPU`(기본 4)는 서로 다른 물리 코어여야 한다. Ryzen 5 5560U에서는 SMT 쌍이 (0,1) (2,3) … (10,11)이다(`lscpu -e`로 확인).
 
+### 거래소 시세 녹화·재생
+
+일정한 간격의 같은 크기 메시지 대신, 실제 시세를 녹화해 크기와 몰림을 그대로 재생한다.
+
+```
+# 업비트 전체 마켓의 호가(30단계)·체결·현재가를 5분 녹화 (공개 시세, API 키 불필요)
+$ ./build/recorder/upbit_recorder --out recordings/upbit.rec --seconds 300
+# 메시지 종류, 크기, 초당 건수, 몰림 확인
+$ python3 scripts/recording_info.py recordings/upbit.rec
+# 재생하며 측정 (끝까지 가면 처음부터 반복)
+$ REPLAY=recordings/upbit.rec ./scripts/run_push.sh
+$ REPLAY=recordings/upbit.rec SPEED=10 ./scripts/run_push.sh   # 10배속
+```
+
+- 녹화 파일에는 메시지마다 **그 메시지를 완성한 소켓 읽기가 끝난 시각**을 적는다(`common/recording.h`). 한 번의 읽기로 같이 온 메시지는 시각이 같고, 재생할 때도 한 번의 쓰기(wss면 한 TLS 레코드, 16KB가 넘으면 여러 개)로 함께 보낸다.
+- 재생되는 메시지는 앞에 예정 송신 시각 20바이트가 붙어 원본보다 20바이트 크다. 지연 계산 방식은 고정 크기 메시지와 같다. 같이 온 묶음에서는 뒤쪽 메시지일수록 앞 메시지의 처리를 기다리므로 지연이 길다.
+- 모든 실행이 녹화의 앞부분부터 `WARMUP + DURATION`초를 똑같이 쓴다. 전체를 쓰려면 `DURATION`을 녹화 길이에 맞춘다.
+- `RATE`, `PAYLOAD`, `BURST`는 쓰지 않는다. `late ticks`는 예정보다 100µs 넘게 늦은 쓰기 횟수다.
+- 시세 데이터라 녹화 파일은 커밋하지 않는다(`/recordings/`는 gitignore).
+
 ### rawws (직접 만든 클라이언트)
 
 `rawws/rawws_client.cpp`는 WebSocket·이벤트 루프 라이브러리 없이 non-blocking 소켓, OpenSSL, 최소한의 프레임 파서만으로 만든 클라이언트다. 라이브러리를 걷어냈을 때 얼마나 남는지 보는 기준선이다.

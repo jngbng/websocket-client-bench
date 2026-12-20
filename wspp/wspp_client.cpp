@@ -51,7 +51,9 @@ int init_client(Client& client, BenchData& config) {
 
   client.on_message([&](wspp::message_view msg) {
     if (config.latency) {
-      config.latency->on_message(msg.text());
+      // Not text(): it is empty for BINARY messages, which replayed exchange streams may use.
+      const auto data = msg.data_view;
+      config.latency->on_message(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
       config.latency->after_message(client.impl.transport.handle());
       return;
     }

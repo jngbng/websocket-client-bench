@@ -8,6 +8,7 @@
 #   POLL_MODES=busy ./scripts/run_push.sh      # only --busy-poll runs
 #   TRANSPORTS="ws wss" ./scripts/run_push.sh  # also over TLS (runs tagged <client>-wss)
 #   ACK_MODES="quick delayed" ./scripts/run_push.sh  # same ACK timing for every client (--tcp-ack)
+#   REPLAY=recordings/upbit.rec SPEED=1 ./scripts/run_push.sh  # recorded stream, looped; RATE etc. unused
 #
 # Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
 # and summary.txt with the "total" line of every run.
@@ -22,6 +23,8 @@ CONNECTIONS=${CONNECTIONS:-1}
 RATE=${RATE:-10000}  # msg/s per connection
 PAYLOAD=${PAYLOAD:-512}
 BURST=${BURST:-1}
+REPLAY=${REPLAY:-}  # recording to replay instead of RATE/PAYLOAD/BURST
+SPEED=${SPEED:-1}
 WARMUP=${WARMUP:-2}
 DURATION=${DURATION:-30}
 REPEAT=${REPEAT:-3}
@@ -43,6 +46,12 @@ declare -A BIN=(
   [rawws]=rawws/rawws_client
 )
 
+server_args=(--rate "$RATE" --payload "$PAYLOAD" --burst "$BURST")
+if [[ -n $REPLAY ]]; then
+  [[ -r $REPLAY ]] || { echo "cannot read REPLAY=$REPLAY" >&2; exit 1; }
+  server_args=(--replay "$REPLAY" --speed "$SPEED" --loop)
+fi
+
 OUT=results/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 
@@ -57,7 +66,7 @@ mkdir -p "$OUT"
   echo "load: $(cat /proc/loadavg)"
   # Its periodic cleanup scans the whole table and stalls a core for ~3 ms (README).
   echo "nf_conntrack_buckets: $(cat /proc/sys/net/netfilter/nf_conntrack_buckets 2>/dev/null || echo n/a)"
-  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES REPLAY=$REPLAY SPEED=$SPEED"
   echo
   lscpu -e 2>/dev/null || true
 } >"$OUT/env.txt"
@@ -97,10 +106,15 @@ for rep in $(seq 1 "$REPEAT"); do
     cat /proc/interrupts /proc/softirqs >"$OUT/$tag.irq.before" 2>/dev/null || true
 
     taskset -c "$SERVER_CPU" "$BUILD_DIR/push_server/push_server" \
-      --port "$PORT" --connections "$CONNECTIONS" --rate "$RATE" --payload "$PAYLOAD" --burst "$BURST" "${tls[@]}" \
+      --port "$PORT" --connections "$CONNECTIONS" "${server_args[@]}" "${tls[@]}" \
       >"$OUT/$tag.server.log" 2>&1 &
     SERVER_PID=$!
-    sleep 0.3
+    # Loading a recording takes a while: wait until the server listens.
+    for _ in $(seq 1 600); do
+      grep -q "waiting for" "$OUT/$tag.server.log" && break
+      kill -0 "$SERVER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
 
     # The client exits on its own (or after a 5 s stall); timeout is the last resort.
     client=(timeout $((WARMUP + DURATION + 60)) taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"

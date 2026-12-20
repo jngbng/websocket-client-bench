@@ -58,6 +58,7 @@ find_package(certify)
 
 add_subdirectory(common)
 add_subdirectory(push_server)
+add_subdirectory(recorder)
 add_subdirectory(uwebsockets)
 add_subdirectory(wspp)
 add_subdirectory(boost_beast)

@@ -182,6 +182,8 @@ int run(int argc, const char* const argv[]) {
   std::string out;
   std::string quotes;
   std::string types;
+  std::string only;
+  std::string ip;
   unsigned int seconds = 0;
   unsigned int orderbook_unit = 0;
   argparse::ArgumentParser program(argv[0]);
@@ -195,6 +197,14 @@ int run(int argc, const char* const argv[]) {
       .help("Quote currencies, comma separated")
       .default_value<std::string>("KRW,BTC,USDT")
       .store_into(quotes);
+  program.add_argument("--markets")
+      .help("Only these markets, comma separated (default: all markets of --quotes)")
+      .default_value<std::string>("")
+      .store_into(only);
+  program.add_argument("--ip")
+      .help("Connect the stream to this address instead of resolving the host name")
+      .default_value<std::string>("")
+      .store_into(ip);
   program.add_argument("--types")
       .help("Stream types, comma separated")
       .default_value<std::string>("orderbook,trade,ticker")
@@ -218,16 +228,25 @@ int run(int argc, const char* const argv[]) {
   boost::certify::enable_native_https_server_verification(ctx);
   const auto endpoints = tcp::resolver(ioc).resolve(kHost, "443");
 
-  const auto markets = fetch_markets(ioc, ctx, endpoints, split(quotes));
+  const auto markets = only.empty() ? fetch_markets(ioc, ctx, endpoints, split(quotes)) : split(only);
   const std::string request = subscription(markets, split(types), orderbook_unit);
   std::printf("%zu markets, subscription %zu bytes\n", markets.size(), request.size());
 
   tcp::socket socket(ioc);
-  net::connect(socket, endpoints);
+  if (ip.empty()) {
+    net::connect(socket, endpoints);
+  } else {
+    socket.connect(tcp::endpoint(net::ip::make_address(ip), 443));
+  }
   socket.set_option(tcp::no_delay(true));
+  const std::string peer = socket.remote_endpoint().address().to_string();
   websocket::stream<ssl::stream<StampedSocket>> ws(StampedSocket(std::move(socket)), ctx);
   tls_handshake(ws.next_layer());
-  ws.handshake(kHost, "/websocket/v1");
+  websocket::response_type response;
+  ws.handshake(response, kHost, "/websocket/v1");
+  // Upbit is behind CloudFront: this names the edge, not the server behind it.
+  std::printf("connected to %s, edge %s\n", peer.c_str(), std::string(response["x-amz-cf-pop"]).c_str());
+  std::fflush(stdout);
   ws.text(true);
   ws.write(net::buffer(request));
 

@@ -147,6 +147,18 @@ $ REPLAY=recordings/upbit.rec SPEED=10 ./scripts/run_push.sh   # 10배속
 - `RATE`, `PAYLOAD`, `BURST`는 쓰지 않는다. `late ticks`는 예정보다 100µs 넘게 늦은 쓰기 횟수다.
 - 시세 데이터라 녹화 파일은 커밋하지 않는다(`/recordings/`는 gitignore).
 
+### 업비트 연결 비교
+
+업비트는 CloudFront 뒤에 있어 어느 서버에 연결됐는지 알 수 없다. 대신 같은 구독을 여러 개 연결해 두고, 같은 메시지가 연결마다 언제 도착하는지 비교한다. 공개 시세만 쓴다.
+
+```
+$ python3 scripts/compare_connections.py -n 4 --seconds 300 -- --markets KRW-BTC,KRW-ETH,KRW-XRP --types trade,orderbook
+```
+
+- 연결마다 `upbit_recorder`를 하나씩 띄우고, 주소는 DNS가 돌려준 CloudFront 주소에 나눠 붙인다. 모두 같은 컴퓨터의 `CLOCK_MONOTONIC`으로 찍으므로 바로 비교할 수 있다.
+- 도착 시각은 10ms 주기에 맞춰져 있다. 업비트가 10ms마다 모아서 보내는 것으로 보인다. `beat`는 그 박자가 연결 0보다 얼마나 늦은지다. 값이 다르면 CloudFront 뒤의 서버가 다르고, 같으면 같은 서버일 가능성이 있다.
+- 업비트는 연결 요청을 초당 5회까지 허용한다.
+
 ### beast_exec, beast_tuned (Beast 수신 경로 개선)
 
 업비트 시세를 재생하면 Beast가 wspp보다 느리다. wss에서 메시지 한 건에 쓰는 사용자 영역 명령어가 wspp의 약 1.8배인데, 한 곳이 아니라 Asio의 비동기 처리에 퍼져 있다. 같은 소스(`boost_beast/beast_tuned_client.cpp`)로 두 가지를 만들어 효과를 나눠 본다. `beast_client`는 Beast 예제 방식 그대로 둔다.

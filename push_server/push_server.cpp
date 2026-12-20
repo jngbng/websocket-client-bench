@@ -68,6 +68,7 @@ struct Options {
   unsigned int burst;  // messages sent back to back per tick
   unsigned int duration;  // seconds, 0 = forever
   bool secure;  // wss
+  std::string cipher;  // only allow this TLS 1.3 cipher suite, empty = OpenSSL default
   std::string replay;  // recording to send instead of fixed-size messages
   double speed;  // replay speed, 2 = twice as fast
   bool loop;  // start the recording over at its end
@@ -125,6 +126,11 @@ bool parse(int argc, const char* const argv[], Options& opt) {
       .default_value(false)
       .implicit_value(true)
       .store_into(opt.loop);
+  program.add_argument("--cipher")
+      .help(
+          "[wss] Only TLS 1.3 with this cipher suite, e.g. TLS_AES_128_GCM_SHA256 (default: client and OpenSSL choose)")
+      .default_value<std::string>("")
+      .store_into(opt.cipher);
   program.add_argument("--stall-us")
       .help("Report send-loop gaps of at least this many µs at exit, 0 = off")
       .default_value(500u)
@@ -312,7 +318,7 @@ ssize_t read_some(Conn& c, char* buf, std::size_t len) {
 }
 
 // Self-signed P-256 certificate for "localhost", valid for a day.
-SSL_CTX* make_server_ctx() {
+SSL_CTX* make_server_ctx(const std::string& cipher) {
   SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
   EVP_PKEY* key = EVP_EC_gen("P-256");
   X509* cert = X509_new();
@@ -328,6 +334,11 @@ SSL_CTX* make_server_ctx() {
   X509_set_issuer_name(cert, name);
   if (X509_sign(cert, key, EVP_sha256()) == 0 || SSL_CTX_use_certificate(ctx, cert) != 1 ||
       SSL_CTX_use_PrivateKey(ctx, key) != 1) {
+    ERR_print_errors_fp(stderr);
+    return nullptr;
+  }
+  if (!cipher.empty() &&
+      (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 || SSL_CTX_set_ciphersuites(ctx, cipher.c_str()) != 1)) {
     ERR_print_errors_fp(stderr);
     return nullptr;
   }
@@ -645,7 +656,7 @@ int main(int argc, const char* const argv[]) {
 
   SSL_CTX* ssl_ctx = nullptr;
   if (opt.secure) {
-    ssl_ctx = make_server_ctx();
+    ssl_ctx = make_server_ctx(opt.cipher);
     if (!ssl_ctx) {
       std::fprintf(stderr, "failed to set up TLS\n");
       return EXIT_FAILURE;

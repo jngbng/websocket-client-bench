@@ -216,6 +216,20 @@ $ TRANSPORTS="ws wss" ./scripts/run_push.sh   # ws와 wss를 같이 돌린다
 
 wss 실행은 `<클라이언트>-wss-<모드>-r<n>`으로 저장되어 `summarize.py` 표에 `beast-wss`처럼 별도 행으로 나온다. libhv는 CPM으로 받을 때 `WITH_OPENSSL`을 켜서 빌드한다(이 옵션을 바꾼 뒤에는 build 폴더를 새로 만드는 것이 안전하다).
 
+### BoringSSL 비교
+
+`-DWITH_BORINGSSL=ON`으로 configure하면 같은 소스를 BoringSSL로도 빌드한다. 약 330MB를 내려받으므로 기본은 꺼져 있다. `push_server`는 항상 OpenSSL을 쓴다.
+
+```
+$ cmake -S . -B build -DWITH_BORINGSSL=ON && cmake --build build
+$ CIPHER=TLS_AES_128_GCM_SHA256 CLIENTS="rawws rawws_boring beast_tuned beast_tuned_boring" TRANSPORTS=wss POLL_MODES=busy ./scripts/run_push.sh
+```
+
+- 추가되는 클라이언트: `rawws_boring`, `beast_boring`, `beast_tuned_boring`. wspp는 BoringSSL에 없는 `BIO_new_ssl_connect()`를 써서 빌드되지 않는다.
+- **`CIPHER`로 암호를 맞춰야 한다.** 그대로 두면 OpenSSL은 AES-256, BoringSSL은 AES-128을 협상해서 다른 조건을 비교하게 된다. 업비트는 `TLS_AES_128_GCM_SHA256`을 쓴다(2026-12 확인). 협상된 암호는 서버 로그의 `TLS` 줄에 남는다.
+- 빌드 조건: OpenSSL 3.6.2(Conan)와 BoringSSL 0.20261208.0 모두 gcc `-O3`, 어셈블리 사용, LTO 없음.
+- BoringSSL에는 read-ahead가 없어 `rawws_boring`은 TLS 레코드마다 소켓을 두 번 읽는다(헤더, 본문). Asio는 자체 버퍼로 읽으므로 Beast는 차이가 없다.
+
 ### ACK 방식 (`--tcp-ack`)
 
 클라이언트 커널이 받은 데이터에 언제 ACK를 보내는지도 수신 지연에 영향을 준다. 이 시점은 메시지 크기와 라이브러리가 소켓을 읽는 방식에 따라 달라져서, 그대로 두면 라이브러리 비교에 섞인다. 예를 들어 512B ws에서 Beast는 메시지마다 ACK를 보내지만, wss에서는 2개마다 보내서 TLS를 쓰는 wss가 오히려 빠르게 나온다. `--tcp-ack`는 모든 클라이언트의 ACK 방식을 맞춘다.

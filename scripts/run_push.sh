@@ -44,6 +44,8 @@ declare -A BIN=(
   [lws]=libwebsockets/lws_client
   [libhv]=libhv/hv_client
   [rawws]=rawws/rawws_client
+  [beast_exec]=boost_beast/beast_exec_client  # not in the default CLIENTS
+  [beast_tuned]=boost_beast/beast_tuned_client
 )
 
 server_args=(--rate "$RATE" --payload "$PAYLOAD" --burst "$BURST")

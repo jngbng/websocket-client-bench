@@ -147,6 +147,23 @@ $ REPLAY=recordings/upbit.rec SPEED=10 ./scripts/run_push.sh   # 10배속
 - `RATE`, `PAYLOAD`, `BURST`는 쓰지 않는다. `late ticks`는 예정보다 100µs 넘게 늦은 쓰기 횟수다.
 - 시세 데이터라 녹화 파일은 커밋하지 않는다(`/recordings/`는 gitignore).
 
+### beast_exec, beast_tuned (Beast 수신 경로 개선)
+
+업비트 시세를 재생하면 Beast가 wspp보다 느리다. wss에서 메시지 한 건에 쓰는 사용자 영역 명령어가 wspp의 약 1.8배인데, 한 곳이 아니라 Asio의 비동기 처리에 퍼져 있다. 같은 소스(`boost_beast/beast_tuned_client.cpp`)로 두 가지를 만들어 효과를 나눠 본다. `beast_client`는 Beast 예제 방식 그대로 둔다.
+
+| 클라이언트 | 바꾼 것 |
+| --- | --- |
+| `beast_exec` | `beast::tcp_stream`(실행기가 `any_io_executor`) 대신 `net::basic_stream_socket<tcp, net::io_context::executor_type>`을 쓴다. 타입만 바꾸면 된다 |
+| `beast_tuned` | 위 변경에 더해 WebSocket과 소켓(wss면 TLS) 사이에 `read_ahead_stream`을 넣는다 |
+
+`read_ahead_stream`은 도착한 데이터를 한 번에 읽고 프레임 경계를 안다. 거래소는 메시지를 여러 개씩 묶어 보내는데, 첫 메시지만 `async_read()`로 받고 이미 다 도착한 나머지는 `ws.read()`로 메모리에서 바로 꺼낸다. 압축(permessage-deflate)을 쓰는 연결에는 맞지 않는다.
+
+```
+$ REPLAY=recordings/upbit.rec CLIENTS="beast beast_exec beast_tuned wspp" TRANSPORTS="ws wss" POLL_MODES=busy ./scripts/run_push.sh
+```
+
+`beast::tcp_stream`을 쓰지 않으므로 소켓 단위 타임아웃(`expires_after`)은 없다. WebSocket 핸드셰이크 타임아웃은 `websocket::stream_base::timeout`으로 그대로 걸린다. 기본 `CLIENTS`에는 들어 있지 않다.
+
 ### rawws (직접 만든 클라이언트)
 
 `rawws/rawws_client.cpp`는 WebSocket·이벤트 루프 라이브러리 없이 non-blocking 소켓, OpenSSL, 최소한의 프레임 파서만으로 만든 클라이언트다. 라이브러리를 걷어냈을 때 얼마나 남는지 보는 기준선이다.

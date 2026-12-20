@@ -34,6 +34,8 @@ PERF=${PERF:-0}  # 1: wrap clients in `perf stat`
 POLL_MODES=${POLL_MODES:-"sleep busy"}
 # ws: plain TCP, wss: TLS (--secure, self-signed certificate made by push_server)
 TRANSPORTS=${TRANSPORTS:-ws}
+# wss only: force this TLS 1.3 cipher suite, so that every TLS library uses the same one
+CIPHER=${CIPHER:-}
 # default: kernel decides when to ACK, quick / delayed: --tcp-ack (runs tagged <client>-quick etc.)
 ACK_MODES=${ACK_MODES:-default}
 
@@ -46,12 +48,20 @@ declare -A BIN=(
   [rawws]=rawws/rawws_client
   [beast_exec]=boost_beast/beast_exec_client  # not in the default CLIENTS
   [beast_tuned]=boost_beast/beast_tuned_client
+  # cmake -DWITH_BORINGSSL=ON
+  [rawws_boring]=boringssl/rawws_boring_client
+  [beast_boring]=boringssl/beast_boring_client
+  [beast_tuned_boring]=boringssl/beast_tuned_boring_client
 )
 
 server_args=(--rate "$RATE" --payload "$PAYLOAD" --burst "$BURST")
 if [[ -n $REPLAY ]]; then
   [[ -r $REPLAY ]] || { echo "cannot read REPLAY=$REPLAY" >&2; exit 1; }
   server_args=(--replay "$REPLAY" --speed "$SPEED" --loop)
+fi
+
+if [[ -n $CIPHER ]]; then
+  server_args+=(--cipher "$CIPHER")
 fi
 
 OUT=results/$(date +%Y%m%d-%H%M%S)
@@ -68,7 +78,7 @@ mkdir -p "$OUT"
   echo "load: $(cat /proc/loadavg)"
   # Its periodic cleanup scans the whole table and stalls a core for ~3 ms (README).
   echo "nf_conntrack_buckets: $(cat /proc/sys/net/netfilter/nf_conntrack_buckets 2>/dev/null || echo n/a)"
-  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES REPLAY=$REPLAY SPEED=$SPEED"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES REPLAY=$REPLAY SPEED=$SPEED CIPHER=$CIPHER"
   echo
   lscpu -e 2>/dev/null || true
 } >"$OUT/env.txt"

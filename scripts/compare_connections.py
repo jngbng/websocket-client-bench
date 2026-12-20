@@ -18,12 +18,14 @@ Public data only. Upbit allows 5 new connections per second.
 
 import argparse
 import cmath
+import hashlib
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from array import array
 from collections import defaultdict
 from pathlib import Path
 
@@ -74,42 +76,69 @@ def beat_text(own, reference):
     return f"{offset % 10:.1f} ms ({strength:.2f})"
 
 
+def record(args, files):
+    """Runs one upbit_recorder per file at the same time. Returns "address, edge" per connection."""
+    if args.n < 2:
+        sys.exit("-n must be at least 2")
+    ips = sorted(set(socket.gethostbyname_ex("api.upbit.com")[2]))
+    procs = []
+    for i, file in enumerate(files):
+        cmd = [args.recorder, "--out", file, "--seconds", str(args.seconds), "--ip", ips[i % len(ips)]]
+        procs.append(subprocess.Popen(cmd + args.recorder_args, stdout=subprocess.PIPE, text=True))
+        time.sleep(0.5)
+    edges = []
+    for i, proc in enumerate(procs):
+        out, _ = proc.communicate()
+        if proc.returncode != 0:
+            sys.exit(f"connection {i} failed with {proc.returncode}:\n{out}")
+        edges.append(next((ln[13:] for ln in out.splitlines() if ln.startswith("connected to ")), "?"))
+    return edges
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-n", type=int, default=4, help="connections (default 4)")
     ap.add_argument("--seconds", type=int, default=300)
     ap.add_argument("--recorder", default="build/recorder/upbit_recorder")
+    ap.add_argument("--keep", metavar="DIR", help="keep the recordings in DIR, to analyse again with --from")
+    ap.add_argument("--from", dest="source", metavar="DIR", help="analyse recordings kept with --keep; records nothing")
     ap.add_argument("recorder_args", nargs="*")
     args = ap.parse_args()
+
+    tmp = None
+    if args.source:
+        source = Path(args.source)
+        files = sorted(source.glob("*.rec"), key=lambda f: int(f.stem))
+        args.n = len(files)
+        edges = (source / "edges.txt").read_text().splitlines()
+    else:
+        if args.keep:
+            source = Path(args.keep)
+            source.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp = tempfile.TemporaryDirectory()
+            source = Path(tmp.name)
+        files = [source / f"{i}.rec" for i in range(args.n)]
+        edges = record(args, files)
+        (source / "edges.txt").write_text("\n".join(edges) + "\n")
     if args.n < 2:
-        ap.error("-n must be at least 2")
+        ap.error("need at least 2 connections")
 
-    ips = sorted(set(socket.gethostbyname_ex("api.upbit.com")[2]))
-    with tempfile.TemporaryDirectory() as tmp:
-        files = [Path(tmp) / f"{i}.rec" for i in range(args.n)]
-        procs = []
-        for i, file in enumerate(files):
-            cmd = [args.recorder, "--out", file, "--seconds", str(args.seconds), "--ip", ips[i % len(ips)]]
-            procs.append(subprocess.Popen(cmd + args.recorder_args, stdout=subprocess.PIPE, text=True))
-            time.sleep(0.5)
-        edges = []
-        for i, proc in enumerate(procs):
-            out, _ = proc.communicate()
-            if proc.returncode != 0:
-                sys.exit(f"connection {i} failed with {proc.returncode}:\n{out}")
-            edges.append(next((ln[13:] for ln in out.splitlines() if ln.startswith("connected to ")), "?"))
-
-        # content -> first arrival per connection; only the time all connections were open
-        arrivals = defaultdict(dict)
-        bounds = []
-        all_times = []
-        for i, file in enumerate(files):
-            times = []
-            for recv_ns, payload in read(file):
-                arrivals[payload].setdefault(i, recv_ns)
-                times.append(recv_ns)
-            bounds.append((times[0], times[-1]))
-            all_times.append(times)
+    # content digest -> first arrival per connection, for the time all connections
+    # were open. A digest instead of the payload keeps the whole market (about
+    # 1.3 MB/s per connection) within the memory of a 1 GB machine.
+    arrivals = defaultdict(dict)
+    bounds = []
+    all_times = []
+    for i, file in enumerate(files):
+        times = array("q")
+        for recv_ns, payload in read(file):
+            arrivals[hashlib.blake2b(payload, digest_size=16).digest()].setdefault(i, recv_ns)
+            times.append(recv_ns)
+        bounds.append((times[0], times[-1]))
+        all_times.append(times)
+    if tmp:
+        tmp.cleanup()
     start, end = max(b[0] for b in bounds), min(b[1] for b in bounds)
     window = [a for a in arrivals.values() if start <= min(a.values()) and max(a.values()) <= end]
     common = [a for a in window if len(a) == args.n]

@@ -16,6 +16,11 @@
 // filler: the 20-byte stamp followed by the recorded message, at the recorded
 // times. Messages that arrived in one read go out in one write.
 //
+// With --flood it sends as fast as the connection takes it, for the most
+// messages a client can receive: --burst frames per write, each stamped with the
+// actual send time (so latency is mostly queueing). At the end it prints its own
+// CPU use, to tell whether the server or the client was the limit.
+//
 // Run it pinned to its own physical core: the sender busy-waits between ticks.
 
 #include <arpa/inet.h>
@@ -34,6 +39,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <argparse/argparse.hpp>
 #include <cctype>
 #include <cerrno>
@@ -72,6 +78,7 @@ struct Options {
   std::string replay;  // recording to send instead of fixed-size messages
   double speed;  // replay speed, 2 = twice as fast
   bool loop;  // start the recording over at its end
+  bool flood;  // no schedule: send as fast as possible
   unsigned int stall_us;  // report send-loop gaps at least this long, 0 = off
 };
 
@@ -126,6 +133,11 @@ bool parse(int argc, const char* const argv[], Options& opt) {
       .default_value(false)
       .implicit_value(true)
       .store_into(opt.loop);
+  program.add_argument("--flood")
+      .help("Send as fast as possible (--rate unused), --burst frames per write, stamped with the send time")
+      .default_value(false)
+      .implicit_value(true)
+      .store_into(opt.flood);
   program.add_argument("--cipher")
       .help(
           "[wss] Only TLS 1.3 with this cipher suite, e.g. TLS_AES_128_GCM_SHA256 (default: client and OpenSSL choose)")
@@ -144,6 +156,10 @@ bool parse(int argc, const char* const argv[], Options& opt) {
   }
   if (opt.payload < bench::kTimestampDigits || opt.rate == 0 || opt.burst == 0) {
     std::cerr << "--payload must be >= " << bench::kTimestampDigits << ", --rate and --burst must be > 0\n";
+    return false;
+  }
+  if (opt.flood && !opt.replay.empty()) {
+    std::cerr << "--flood and --replay don't mix\n";
     return false;
   }
   if (!(opt.speed > 0)) {
@@ -703,12 +719,19 @@ int main(int argc, const char* const argv[]) {
   std::size_t payload_offset = 0;
   std::vector<char> frame = make_frame(opt.payload, payload_offset);
   char* stamp = frame.data() + payload_offset;
+  // --flood: all burst frames in one buffer, one write per tick.
+  std::vector<char> flood_frames;
+  if (opt.flood) {
+    for (unsigned int b = 0; b < opt.burst; ++b) {
+      flood_frames.insert(flood_frames.end(), frame.begin(), frame.end());
+    }
+  }
 
   const std::uint64_t period_ns = 1'000'000'000ull * opt.burst / opt.rate;
   const std::uint64_t start_ns = bench::now_ns() + 100'000'000ull;  // let clients settle
   const std::uint64_t end_ns = opt.duration == 0 ? 0 : start_ns + opt.duration * 1'000'000'000ull;
   // A tick is late if it starts more than one period behind, in a replay more than 100 us.
-  const std::uint64_t late_ns = replay ? 100'000 : period_ns;
+  const std::uint64_t late_ns = replay ? 100'000 : opt.flood ? ~std::uint64_t{0} / 2 : period_ns;
   std::uint64_t late_ticks = 0;
   std::uint64_t ticks_sent = 0;
   std::uint64_t messages_sent = 0;
@@ -734,6 +757,8 @@ int main(int argc, const char* const argv[]) {
   if (replay) {
     std::printf("push_server: sending the recording\n");
     replay->prepare(0, start_ns);
+  } else if (opt.flood) {
+    std::printf("push_server: flooding, %u frame(s) per write\n", opt.burst);
   } else {
     std::printf("push_server: sending, tick every %lu ns\n", static_cast<unsigned long>(period_ns));
   }
@@ -743,7 +768,10 @@ int main(int argc, const char* const argv[]) {
     if (replay && !opt.loop && tick == replay->batches()) {
       break;
     }
-    const std::uint64_t scheduled = start_ns + (replay ? replay->offset_ns(tick) : tick * period_ns);
+    std::uint64_t scheduled = start_ns + (replay ? replay->offset_ns(tick) : tick * period_ns);
+    if (opt.flood) {
+      scheduled = std::max(start_ns, bench::now_ns());
+    }
     if (end_ns != 0 && scheduled >= end_ns) {
       break;
     }
@@ -773,7 +801,12 @@ int main(int argc, const char* const argv[]) {
 
     // The stamp is the schedule, not `now`: if we fall behind, clients see it.
     // Replay batches were prepared ahead of time, below.
-    if (!replay) {
+    if (opt.flood) {
+      const std::uint64_t sent = bench::now_ns();
+      for (unsigned int b = 0; b < opt.burst; ++b) {
+        bench::encode_timestamp(flood_frames.data() + b * frame.size() + payload_offset, sent);
+      }
+    } else if (!replay) {
       bench::encode_timestamp(stamp, scheduled);
     }
     ++ticks_sent;
@@ -783,6 +816,8 @@ int main(int argc, const char* const argv[]) {
       if (replay) {
         const std::string_view frames = replay->frames(tick);
         ok = write_all(clients[i], frames.data(), frames.size());
+      } else if (opt.flood) {
+        ok = write_all(clients[i], flood_frames.data(), flood_frames.size());
       } else {
         for (unsigned int b = 0; b < opt.burst && ok; ++b) {
           ok = write_all(clients[i], frame.data(), frame.size());
@@ -802,6 +837,18 @@ int main(int argc, const char* const argv[]) {
   std::printf("push_server: done, ticks %lu, late ticks %lu, messages %lu\n", static_cast<unsigned long>(ticks_sent),
               static_cast<unsigned long>(late_ticks), static_cast<unsigned long>(messages_sent));
   stalls.report(start_ns);
+  {
+    // Near 100%: the server, not the client, set the pace (--flood).
+    rusage ru{};
+    ::getrusage(RUSAGE_SELF, &ru);
+    const double cpu = static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+                       static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
+    const double wall = static_cast<double>(bench::now_ns() - start_ns) / 1e9;
+    std::printf("push_server: cpu %.1f%% of one core while sending (user %.2fs sys %.2fs, %.2fs)\n",
+                wall > 0 ? 100.0 * cpu / wall : 0.0,
+                static_cast<double>(ru.ru_utime.tv_sec) + ru.ru_utime.tv_usec / 1e6,
+                static_cast<double>(ru.ru_stime.tv_sec) + ru.ru_stime.tv_usec / 1e6, wall);
+  }
   for (auto& c : clients) {
     close_conn(c);
   }

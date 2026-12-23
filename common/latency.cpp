@@ -1,8 +1,10 @@
 #include "common/latency.h"
 
+#include <dlfcn.h>
 #include <hdr/hdr_histogram.h>
 #include <linux/tcp.h>  // tcp_info with the segment counters; glibc's lacks them
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 
@@ -37,6 +39,13 @@ hdr_histogram* make_hist() {
     std::exit(EXIT_FAILURE);
   }
   return h;
+}
+
+double cpu_seconds() {
+  rusage ru{};
+  ::getrusage(RUSAGE_SELF, &ru);
+  return static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+         static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
 }
 
 double us(std::int64_t ns) {
@@ -89,6 +98,13 @@ LatencyRecorder::LatencyRecorder(std::string name, const CmdOpt& opt)
       watchdog_([this] {
         watchdog();
       }) {
+  rxstamp_last_ns_ = reinterpret_cast<RxStampFn>(dlsym(RTLD_DEFAULT, "rxstamp_last_ns"));
+  rxstamp_reads_ = reinterpret_cast<std::uint64_t (*)()>(dlsym(RTLD_DEFAULT, "rxstamp_reads"));
+  rxstamp_bytes_ = reinterpret_cast<std::uint64_t (*)()>(dlsym(RTLD_DEFAULT, "rxstamp_bytes"));
+  if (rxstamp_last_ns_ != nullptr) {
+    to_kernel_hist_ = make_hist();
+    in_client_hist_ = make_hist();
+  }
 }
 
 LatencyRecorder::~LatencyRecorder() {
@@ -96,6 +112,10 @@ LatencyRecorder::~LatencyRecorder() {
   watchdog_.detach();
   hdr_close(interval_hist_);
   hdr_close(total_hist_);
+  if (to_kernel_hist_ != nullptr) {
+    hdr_close(to_kernel_hist_);
+    hdr_close(in_client_hist_);
+  }
 }
 
 void LatencyRecorder::record(std::uint64_t sent_ns, std::size_t payload_bytes, std::uint64_t recv_ns) {
@@ -123,11 +143,25 @@ void LatencyRecorder::record(std::uint64_t sent_ns, std::size_t payload_bytes, s
     return;
   }
 
+  if (measured_from_ns_ == 0) [[unlikely]] {
+    measured_from_ns_ = recv_ns;
+    cpu_at_start_s_ = cpu_seconds();
+    if (rxstamp_reads_ != nullptr && rxstamp_bytes_ != nullptr) {
+      reads_at_start_ = rxstamp_reads_();
+      bytes_at_start_ = rxstamp_bytes_();
+    }
+  }
   const auto latency = static_cast<std::int64_t>(recv_ns - sent_ns);
   hdr_record_value(interval_hist_, latency);
   hdr_record_value(total_hist_, latency);
   ++interval_count_;
   interval_bytes_ += payload_bytes;
+  total_bytes_ += payload_bytes;
+  if (rxstamp_last_ns_ != nullptr) {
+    split_pending_ = true;
+    split_sent_ns_ = sent_ns;
+    split_recv_ns_ = recv_ns;
+  }
 
   if (recv_ns >= next_report_ns_) [[unlikely]] {
     report_interval(recv_ns);
@@ -148,6 +182,59 @@ void LatencyRecorder::remember(int fd) {
   if (std::find(fds_.begin(), fds_.end(), fd) == fds_.end()) {
     fds_.push_back(fd);
   }
+}
+
+void LatencyRecorder::record_split(int fd) {
+  // Same message as the last record(): its two parts add up to its total.
+  split_pending_ = false;
+  const std::uint64_t kernel_ns = rxstamp_last_ns_(fd);
+  if (kernel_ns == 0) {
+    ++no_stamp_;
+    return;
+  }
+  if (kernel_ns < split_sent_ns_ || kernel_ns > split_recv_ns_) [[unlikely]] {
+    ++bad_stamp_;
+    return;
+  }
+  hdr_record_value(to_kernel_hist_, static_cast<std::int64_t>(kernel_ns - split_sent_ns_));
+  hdr_record_value(in_client_hist_, static_cast<std::int64_t>(split_recv_ns_ - kernel_ns));
+}
+
+void LatencyRecorder::print_split() const {
+  if (rxstamp_last_ns_ == nullptr) {
+    return;  // shim not preloaded: nothing to say
+  }
+  if (to_kernel_hist_->total_count == 0) {
+    // Loaded but no stamped read: the library bypasses libc (unsupported), not "zero".
+    std::printf("[%s] split unavailable: no kernel receive stamp (stamped reads=%" PRIu64 " no_stamp=%" PRIu64 ")\n",
+                name_.c_str(), rxstamp_reads_ != nullptr ? rxstamp_reads_() : 0, no_stamp_);
+    return;
+  }
+  print_percentiles("to_kernel", name_, to_kernel_hist_);
+  print_percentiles("in_client", name_, in_client_hist_);
+  std::printf("[%s] split no_stamp=%" PRIu64 " bad_stamp=%" PRIu64, name_.c_str(), no_stamp_, bad_stamp_);
+  if (rxstamp_reads_ != nullptr && rxstamp_bytes_ != nullptr && total_hist_->total_count != 0) {
+    // Socket reads that returned data while measuring; with TLS these are TLS bytes.
+    const std::uint64_t reads = rxstamp_reads_() - reads_at_start_;
+    const std::uint64_t bytes = rxstamp_bytes_() - bytes_at_start_;
+    std::printf(" reads_per_msg=%.2f bytes_per_read=%.0f",
+                static_cast<double>(reads) / static_cast<double>(total_hist_->total_count),
+                reads != 0 ? static_cast<double>(bytes) / static_cast<double>(reads) : 0.0);
+  }
+  std::printf("\n");
+}
+
+void LatencyRecorder::print_throughput() const {
+  // Over the measured window. cpu near 100%: the client was the limit (push_server --flood).
+  const std::uint64_t last = last_recv_ns_.load(std::memory_order_relaxed);
+  if (measured_from_ns_ == 0 || last <= measured_from_ns_) {
+    return;
+  }
+  const double secs = static_cast<double>(last - measured_from_ns_) / static_cast<double>(kNsPerSec);
+  std::printf("[%s] throughput msg/s=%.0f MiB/s=%.1f cpu=%.1f%%\n", name_.c_str(),
+              static_cast<double>(total_hist_->total_count) / secs,
+              static_cast<double>(total_bytes_) / secs / (1024.0 * 1024.0),
+              100.0 * (cpu_seconds() - cpu_at_start_s_) / secs);
 }
 
 void LatencyRecorder::print_acks() const {
@@ -211,6 +298,8 @@ void LatencyRecorder::abort_run(const char* why) {
 
 void LatencyRecorder::finish(int exit_code) {
   print_percentiles("total", name_, total_hist_);
+  print_split();
+  print_throughput();
   print_acks();
   if (malformed_ != 0 || negative_ != 0) {
     std::printf("[%s] malformed=%" PRIu64 " negative=%" PRIu64 "\n", name_.c_str(), malformed_, negative_);

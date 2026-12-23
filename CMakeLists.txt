@@ -65,6 +65,7 @@ add_subdirectory(boost_beast)
 add_subdirectory(libwebsockets)
 add_subdirectory(libhv)
 add_subdirectory(rawws)
+add_subdirectory(rxstamp)
 
 option(WITH_BORINGSSL "Also build the wss clients against BoringSSL (downloads it, ~330 MB)" OFF)
 if(WITH_BORINGSSL)

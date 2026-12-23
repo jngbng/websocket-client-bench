@@ -9,6 +9,12 @@ Reads <client>-<mode>-r<rep>.log (the client's "total" line) and
 mode it shows the median over repeats of every percentile, the worst max, the
 late ticks summed over runs, and how many runs failed or had late ticks.
 Failed runs (no total line, or an ERROR line) are left out of the medians.
+
+With RXSTAMP=1 a second table splits the latency at the kernel receive time:
+to_kernel (scheduled send -> kernel had the data) and in_client (kernel ->
+callback). Each part is its own distribution: the p50 of the parts does not
+add up to the p50 of the total. With FLOOD=1 a third table shows messages per
+second and the CPU use of client and server (near 100%: that side was the limit).
 """
 
 import argparse
@@ -21,13 +27,17 @@ RUN_RE = re.compile(r"^(?P<client>.+)-(?P<mode>sleep|busy)-r(?P<rep>\d+)\.log$")
 TOTAL_RE = re.compile(r"\] total (?P<fields>.*)$")
 FIELD_RE = re.compile(r"(\S+?)=([\d.]+)(?:us)?")
 ACKS_RE = re.compile(r"acks_per_seg=([\d.]+)")
+PART_RE = re.compile(r"\] (?P<part>to_kernel|in_client) (?P<fields>.*)$")
+TPUT_RE = re.compile(r"\] throughput msg/s=(?P<rate>[\d.]+) MiB/s=(?P<mib>[\d.]+) cpu=(?P<cpu>[\d.]+)%")
+SERVER_CPU_RE = re.compile(r"push_server: cpu ([\d.]+)%")
+SPLIT_PCTS = ["p50", "p90", "p99", "p99.9"]
 LATE_RE = re.compile(r"ticks (\d+), late ticks (\d+)")
 
 PCTS = ["p50", "p90", "p99", "p99.9", "p99.99", "max"]
 
 
 def parse_run(log: Path):
-    run = {"failed": False, "late": None, "ticks": None, "acks": None}
+    run = {"failed": False, "late": None, "ticks": None, "acks": None, "parts": {}, "tput": None, "server_cpu": None}
     text = log.read_text(errors="replace")
     total = None
     for line in text.splitlines():
@@ -36,6 +46,12 @@ def parse_run(log: Path):
         m = ACKS_RE.search(line)
         if m:
             run["acks"] = float(m.group(1))
+        m = PART_RE.search(line)
+        if m:
+            run["parts"][m.group("part")] = {k: float(v) for k, v in FIELD_RE.findall(m.group("fields"))}
+        m = TPUT_RE.search(line)
+        if m:
+            run["tput"] = {k: float(v) for k, v in m.groupdict().items()}
         m = TOTAL_RE.search(line)
         if m:
             total = dict(FIELD_RE.findall(m.group("fields")))
@@ -47,9 +63,13 @@ def parse_run(log: Path):
             run[p] = float(total[p])
     server = log.with_name(log.name[: -len(".log")] + ".server.log")
     if server.exists():
-        m = LATE_RE.search(server.read_text(errors="replace"))
+        server_text = server.read_text(errors="replace")
+        m = LATE_RE.search(server_text)
         if m:
             run["ticks"], run["late"] = int(m.group(1)), int(m.group(2))
+        m = SERVER_CPU_RE.search(server_text)
+        if m:
+            run["server_cpu"] = float(m.group(1))
     return run
 
 
@@ -109,6 +129,45 @@ def main():
         late = f"{sum(lates)} ({late_runs})" if lates else "-"
         acks = fmt_acks([r["acks"] for r in ok if r["acks"] is not None])
         print(f"| {client} | {mode} | {len(ok)}/{len(rs)} | " + " | ".join(cells) + f" | {acks} | {late} |")
+
+    def med(vals):
+        return statistics.median(vals) if vals else None
+
+    if any(r["parts"] for rs in runs.values() for r in rs):
+        print()
+        print("Latency split at the kernel receive time (µs, median over runs; parts do not add up by percentile).")
+        print()
+        head = [f"to_kernel {p}" for p in SPLIT_PCTS] + [f"in_client {p}" for p in SPLIT_PCTS]
+        print("| client | mode | " + " | ".join(head) + " |")
+        print("|---|---|" + "---:|" * len(head))
+        for (client, mode), rs in sorted(runs.items()):
+            ok = [r for r in rs if not r["failed"]]
+            cells = []
+            for part in ("to_kernel", "in_client"):
+                for p in SPLIT_PCTS:
+                    cells.append(fmt(med([r["parts"][part][p] for r in ok if part in r["parts"]])))
+            print(f"| {client} | {mode} | " + " | ".join(cells) + " |")
+
+    # Only meaningful when push_server floods; at a fixed rate it is just the rate.
+    flood = env.exists() and "FLOOD=1" in env.read_text()
+    if flood and any(r["tput"] for rs in runs.values() for r in rs):
+        print()
+        print("Throughput of the median run (by msg/s) with the range over runs. CPU: % of one core; near 100% marks the side that set the pace.")
+        print()
+        print("| client | mode | msg/s (median run) | range | MiB/s | client cpu | server cpu |")
+        print("|---|---|---:|---|---:|---:|---:|")
+        pct = lambda v: "-" if v is None else f"{v:.0f}%"
+        for (client, mode), rs in sorted(runs.items()):
+            ok = sorted((r for r in rs if not r["failed"] and r["tput"]), key=lambda r: r["tput"]["rate"])
+            if not ok:
+                print(f"| {client} | {mode} | - | - | - | - | - |")
+                continue
+            # One run's numbers together: medians per column could mix a fast run's
+            # rate with a slow run's CPU.
+            mid = ok[(len(ok) - 1) // 2]
+            lo, hi = ok[0]["tput"]["rate"], ok[-1]["tput"]["rate"]
+            print(f"| {client} | {mode} | {mid['tput']['rate']:,.0f} | {lo / 1e6:.2f}M–{hi / 1e6:.2f}M | "
+                  f"{fmt(mid['tput']['mib'])} | {pct(mid['tput']['cpu'])} | {pct(mid['server_cpu'])} |")
 
     if args.runs:
         print()

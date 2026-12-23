@@ -8,81 +8,83 @@ libwebsocket의 benchmark를 참고했다. 샘플 웹소켓 서버를 두고, �
 
 ## TL;DR; 결과
 
-밴치마크 스킬이 부족해서 수치는 실험마다 편차가 커서 큰 의미가 없었다.
+2026-12-23, 컴퓨터 한 대(AMD Ryzen 5 5560U, Fedora, kernel 7.3.3, GCC 16.2), loopback, 커밋 `5079263`. 서버는 CPU 2, 클라이언트는 CPU 4에 고정했고, 다른 작업은 systemd cgroup으로 다른 코어로 옮겼다([코어 격리](#코어-격리)). `nf_conntrack_buckets=8192`, wss는 모두 TLS 1.3 `TLS_AES_128_GCM_SHA256`. 실패, malformed, 시각 오류(`bad_stamp`, `no_stamp`)는 모든 실행에서 0이었다.
 
-> 아래 표는 측정 코드 버그 수정 전 수치다. Beast 클라이언트가 수신 버퍼를 비우지 않았고, 클라이언트마다 opcode(TEXT/BINARY)와 바이트 집계 방식이 달랐다. 수정 후 다시 측정해야 한다.
+이 수치는 같은 컴퓨터 안에서 라이브러리끼리 비교하기 위한 것이다. 실제 네트워크나 다른 CPU에서는 크기와 순서가 달라질 수 있다.
 
-`uwebsocket`, `libhv`는 더 빠르게 측정되었고 `libwebsocket`은 `boost/beast`와 별 차이가 없었다.
+- **수신 지연**은 rawws, wspp, beast_tuned가 가장 짧다. ws에서는 rawws가 가장 짧고 wspp와 beast_tuned는 범위가 겹친다. wss에서는 셋의 범위가 모두 겹친다. 기존 beast는 이들보다 길고, lws는 가장 길다.
+- 지연을 커널 도착 시각으로 나눠 보면, p50에서 `to_kernel`(서버, loopback, 커널 몫)은 클라이언트와 관계없이 ws 약 6µs, wss 약 9~11µs였다. 클라이언트 사이의 차이는 대부분 `in_client`(커널 → 콜백)에서 난다.
+- **최대 수신 처리량**은 libhv, beast_tuned, rawws가 초당 100만 개 이상, beast와 lws는 약 30~56만 개였다. 느린 쪽은 클라이언트 CPU가 96~99%여서 클라이언트가 병목이다.
+- **echo 왕복 처리량**은 uws가 가장 높고 libhv, wspp, beast와 beast_coro, lws 순이다. 서버와 클라이언트 모두 CPU가 100%에 이르지 않아, 이 숫자가 어느 쪽의 한계인지는 알 수 없다.
 
-**CPU boost ON, RPS pinning OFF**
+### 수신 지연 (업비트 시세 재생)
 
-**500 connections, no-gzip, payload: 1024 bytes (pick 2nd result):**
+`results/20261223-182756`: `RXSTAMP=1 REPLAY=recordings/upbit-20261220.rec POLL_MODES=busy REPEAT=3 DURATION=20`. 업비트 KRW 전 종목 시세를 녹화된 시각대로 재생했다(메시지 중앙값 1.9 KB, 97%가 묶음으로 도착). 단위는 µs이고, p50은 3회 중앙값(괄호는 3회 최소~최대), p99는 3회 중앙값이다. libhv는 busy-poll이 없어 빠졌다.
 
-| library            | compile-time | speed (msg/sec) | KiB/sec |
-| ------------------ | ------------ | --------------- | ------- |
-| uwebsocket(max)    | 0.826s       | 109,653         | 110,081 |
-| wspp               | 4.385s       | 81,200          | 81,200  |
-| boost/beast        | 13.981s      | 56,700          | 56,700  |
-| boost/beast + coro | 13.981s      | 53,050          | 53,050  |
-| libwebsocket       | 3.956s       | 49,887          | 49,887  |
-| libhv              | 5.357s       | 86,670          | 86,670  |
+| 클라이언트 | total p50 | total p99 | to_kernel p50 | to_kernel p99 | in_client p50 | in_client p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| rawws | 13.4 (13.4–15.2) | 25.9 | 5.9 (5.9–6.3) | 16.1 | 7.2 (7.2–8.4) | 13.7 |
+| wspp | 16.8 (15.6–18.3) | 41.7 | 6.1 (5.7–6.5) | 19.6 | 10.0 (9.2–11.3) | 27.6 |
+| beast_tuned | 18.7 (15.6–19.2) | 43.7 | 6.5 (5.8–6.8) | 20.7 | 11.6 (9.3–11.8) | 29.0 |
+| beast | 22.6 (20.2–22.8) | 62.1 | 6.7 (5.9–6.7) | 22.6 | 14.9 (13.0–15.1) | 49.0 |
+| lws | 45.8 (45.6–45.8) | 184.4 | 6.0 (6.0–6.0) | 57.7 | 39.1 (39.0–39.2) | 163.7 |
+| rawws wss | 21.1 (20.9–23.8) | 37.2 | 10.5 (10.5–11.5) | 23.3 | 10.3 (10.2–11.8) | 16.5 |
+| wspp wss | 23.0 (22.6–26.9) | 48.3 | 10.3 (9.9–10.8) | 26.3 | 12.5 (12.4–15.7) | 23.3 |
+| beast_tuned wss | 23.3 (22.7–29.2) | 43.2 | 9.4 (9.3–11.3) | 22.4 | 13.7 (13.3–17.5) | 25.2 |
+| beast wss | 34.7 (30.7–35.3) | 78.1 | 11.0 (10.6–11.1) | 29.5 | 23.2 (19.8–23.6) | 53.9 |
+| lws wss | 50.5 (50.3–53.7) | 164.6 | 10.6 (10.5–10.9) | 25.1 | 40.1 (40.1–41.9) | 142.3 |
 
-**2 connections, no-gzip, payload: 512 bytes (pick 2nd result):**
+- `total`은 예정된 송신 시각 → 콜백, `to_kernel`은 예정된 송신 시각 → 커널 도착, `in_client`는 커널 도착 → 콜백이다. 분위수끼리는 더해지지 않는다([커널 도착 시각으로 지연 나누기](#커널-도착-시각으로-지연-나누기-rxstamp1)).
+- ws에서 wspp와 beast_tuned, wss에서 rawws, wspp, beast_tuned는 범위가 겹친다. 이 셋 사이의 순서는 이 측정으로 정할 수 없다. ws의 rawws는 wspp와 범위가 겹치지 않는다.
+- `to_kernel` p50은 클라이언트끼리 거의 같다(ws 5.9~6.7, wss 9.4~11.0). 그래서 이 값을 "클라이언트와 관계없는 하한"으로 볼 수 있다. 다만 p99는 lws ws만 57.7µs로 다른 클라이언트(16~23µs)보다 훨씬 크다. 시각은 마지막 읽기의 것을 붙이므로, 한 번에 여러 메시지를 읽는 클라이언트는 시간이 `in_client`에서 `to_kernel`로 옮겨 간다. 꼬리에서는 `to_kernel`도 클라이언트의 읽기 방식에 따라 달라진다고 봐야 한다.
+- wspp ws 실행 1회에서 서버 송신이 100µs 넘게 늦은 tick이 1번 있었다. 500µs 이상 서버 멈춤은 실행마다 0~3번이었다.
 
-| library            | compile-time | speed (msg/sec) | Kib/sec |
-| ------------------ | ------------ | --------------- | ------- |
-| uwebsocket(max)    | 0.826s       | 102,090         | 51,443  |
-| wspp               | 4.385s       | 98,050          | 49,025  |
-| boost/beast        | 13.981s      | 63,035          | 31,517  |
-| boost/beast + coro | 13.981s      | 53,050          | 53,050  |
-| libwebsocket       | 3.956s       | 61,799          | 30,899  |
-| libhv              | 5.357s       | 63,502          | 31,751  |
+### 최대 수신 처리량
 
+`results/20261223-183931`: `FLOOD=1 BURST=16 PAYLOAD=512 POLL_MODES=sleep REPEAT=3 DURATION=10`. 서버가 512 B 프레임 16개씩 최대 속도로 보낸다. CPU는 코어 하나를 100%로 본 사용률이다(3회 중앙값). 100%에 가까운 쪽이 병목이다.
 
-**CPU boost OFF, RPS pinning ON**
+| 클라이언트 | ws msg/s (3회 범위) | 클라 CPU | 서버 CPU | wss msg/s (3회 범위) | 클라 CPU | 서버 CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| libhv | 3,808,167 (1.81M–4.37M) | 83% | 58% | 1,986,833 (1.83M–1.99M) | 92% | 68% |
+| beast_tuned | 1,996,315 (1.97M–3.90M) | 81% | 70% | 1,812,819 (1.81M–1.81M) | 92% | 64% |
+| rawws | 1,884,997 (1.88M–1.90M) | 66% | 68% | 1,362,631 (1.36M–1.37M) | 73% | 74% |
+| beast | 555,038 (550k–558k) | 96% | 10% | 553,615 (553k–556k) | 97% | 22% |
+| beast_coro | 544,439 (539k–547k) | 97% | 10% | 546,360 (545k–548k) | 97% | 21% |
+| lws | 296,344 (290k–297k) | 98% | 6% | 337,749 (338k–339k) | 98% | 14% |
+| wspp | 296,140 (294k–297k) | 99% | 6% | 1,098,658 (1.06M–1.11M) | 95% | 41% |
 
-**500 connections, no-gzip, payload: 1024 bytes (pick 2nd result):**
+- beast, beast_coro, lws, wspp ws는 클라이언트 CPU가 96~99%여서 **클라이언트가 병목**이다.
+- libhv, beast_tuned, rawws는 클라이언트도 서버도 100%에 이르지 않는다. 무엇이 한계인지는 확인하지 않았다(후보는 loopback TCP의 창 크기나 커널 복사).
+- libhv와 beast_tuned의 ws는 3회 범위가 2배 넘게 벌어진다. 이 두 값은 순위를 매기기 어렵다.
+- wspp는 wss(110만)가 ws(30만)보다 3.7배 빠르고, lws도 wss가 조금 빠르다. 원인은 확인하지 않았다.
+- 이 모드에서 서버는 소켓 버퍼가 차면 send에서 기다리므로, 서버 멈춤 수는 의미가 없다. 지연(p50 수 ms)도 대기열 시간이므로 보지 않는다.
 
-| library            | compile-time | speed (msg/sec) | KiB/sec |
-| ------------------ | ------------ | --------------- | ------- |
-| uwebsocket(max)    | 0.826s       | 52,311          | 52,515  |
-| wspp               | 4.385s       | 60,408          | 60,408  |
-| boost/beast        | 13.981s      | 45,050          | 45,050  |
-| boost/beast + coro | 13.981s      | 48,350          | 48,350  |
-| libwebsocket       | 3.956s       | 42,027          | 42,027  |
-| libhv              | 5.357s       | 56,427          | 56,427  |
+### echo 왕복 처리량
 
-**2 connections, no-gzip, payload: 512 bytes (pick 2nd result):**
+`results/echo-20261223-184804`: `scripts/run_echo.sh`, `CONNECTIONS="2 500" PAYLOAD="512 1024" REPEAT=2 DURATION=12`. 서버는 uWebSockets `ws_echo_server`이고, 클라이언트가 보낸 메시지가 되돌아온 횟수를 센다. 대역폭이 아니라 **왕복** 처리량이다. 단위는 Msg/sec, 2회 실행 값이다.
 
-| library            | compile-time | speed (msg/sec) | Kib/sec |
-| ------------------ | ------------ | --------------- | ------- |
-| uwebsocket(max)    | 0.826s       | 31,204          | 15,723  |
-| wspp               | 4.385s       | 36,497          | 18,248  |
-| boost/beast        | 13.981s      | 28,295          | 14,147  |
-| boost/beast + coro | 13.981s      | 28,445          | 14,222  |
-| libwebsocket       | 3.956s       | 22,837          | 11,418  |
-| libhv              | 5.357s       | 28,205          | 14,102  |
+| 클라이언트 | 2 연결, 512 B | 2 연결, 1024 B | 500 연결, 512 B | 500 연결, 1024 B |
+|---|---:|---:|---:|---:|
+| uws (`load_test_websocket`) | 115,003 / 124,984 | 112,500 / 112,760 | 124,240 / 123,521 | 121,285 / 122,097 |
+| libhv | 104,820 / 113,606 | 100,544 / 101,112 | 110,260 / 109,748 | 100,795 / 108,530 |
+| wspp | 99,290 / 98,916 | 101,344 / 92,832 | 96,500 / 97,000 | 89,500 / 89,000 |
+| beast | 80,035 / 79,821 | 79,639 / 79,932 | 86,250 / 86,628 | 82,750 / 81,000 |
+| beast_coro | 80,104 / 79,856 | 79,400 / 78,710 | 82,250 / 81,372 | 78,872 / 78,000 |
+| lws | 65,760 / 66,302 | 56,292 / 56,110 | 73,750 / 73,625 | 57,750 / 57,729 |
 
-**Hardware:**
-```
-OS: Linux fedora 6.19.11-200.fc43.x86_64 #1 SMP PREEMPT_DYNAMIC Thu Apr  2 16:55:52 UTC 2026 x86_64 GNU/Linux
-Comiler: gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)
-CPU: AMD Ryzen 5 5560U with Radeon Graphics
-```
+- 서버 CPU는 40~64%, 클라이언트 CPU는 62~82%였다. 어느 쪽도 코어 하나를 다 쓰지 않으므로, 이 숫자를 서버나 클라이언트의 최대 성능으로 볼 수 없다.
+- beast와 beast_coro는 2 연결, 512 B에서, wspp와 libhv는 2 연결, 1024 B에서 두 실행 값이 겹친다. 그 외 순서는 두 실행 모두 같다.
+- rawws와 beast_tuned는 push 모드만 지원해서 빠졌다.
 
 ### 결과 분석
 
 - `uwebsocket(max)`(v20.71.0): 실제 웹소켓 클라이언트 구현체는 아니다. tcp socket을 이용해 웹소켓 프로토콜을 시뮬레이션한다. 해당 시스템에서 나올 수 있는 웹소켓 클라이언트의 최대 성능을 측정하기 위한 기준이 된다.
 - [wspp](https://github.com/pinwhell/wspp)(v0.1.0): 라이브러리가 event loop를 제공하진 않기 때문에, N개의 연결을 시뮬레이션하기 위해 busy polling 방식으로 구현했다. gzip compress 기능이 없다.
 - `boost/beast`(v1.90.0): C++ 애증의 프로젝트 Boost에 포함된 구현체. 컴파일 속도가 너무 느리고, 사용이 편하진 않다.
-- `libwebsocket`(v4.3.5): 중국산 C구현체. system event loop를 사용했다. 생각보단 느렸다. 다른 구현체와 다르게 매번 send 버퍼에 메시지를 복사하는 동작이 들어가서 그런가 싶기도 하다.
+- `libwebsocket`(v4.3.5): 중국산 C구현체. system event loop를 사용했다.
 - [`CAF`](https://github.com/actor-framework/actor-framework): C++ actor 구현체. 웹소켓 구현체가 experimental로 제공된다.
 - [`PhotonLibOS`](https://github.com/alibaba/PhotonLibOS): v0.9.4 (on-dev) 에서 간단한 웹소켓 구현체가 추가되었다.
 
-
-`libwebsocket`와 `boost/beast`의 성능이 비슷한게 신기했다. `libwebsocket`이 더 빠르길 기대했는데, 오히려 살짝 느리게 나왔다.
-
-`wspp`는 왜 훨씬 빠른지 궁금하다. 다른 구현체는 자체 event loop 기능을 들어가는데, wspp는 epoll을 쓰지만, 여러 connection을 묶어서 polling하는 API가 없어서 busy-polling으로 구현해버렸기 때문인가 싶기도 하다. 혹은 일부 기능이 빠져 있나? 자동 heartbeat이라던가. `uwebsocket`이 client 구현체를 제공 안 하는게 아쉬운데, `usockets` + `wspp`로 만들면 어떨까?
 
 ## TODO
 

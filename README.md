@@ -19,7 +19,7 @@ libwebsocket의 benchmark를 참고했다. 샘플 웹소켓 서버를 두고, �
 
 ### 수신 지연 (업비트 시세 재생)
 
-`results/20261223-182756`: `RXSTAMP=1 REPLAY=recordings/upbit-20261220.rec POLL_MODES=busy REPEAT=3 DURATION=20`. 업비트 KRW 전 종목 시세를 녹화된 시각대로 재생했다(메시지 중앙값 1.9 KB, 97%가 묶음으로 도착). 단위는 µs이고, p50은 3회 중앙값(괄호는 3회 최소~최대), p99는 3회 중앙값이다. libhv는 busy-poll이 없어 빠졌다.
+`results/20261223-182756`: `RXSTAMP=1 REPLAY=recordings/upbit-20261220.rec POLL_MODES=busy REPEAT=3 DURATION=20`. 업비트 전체 934개 마켓(KRW, BTC, USDT)의 시세를 녹화된 시각대로 재생했다(메시지 중앙값 1.9 KB, 97%가 묶음으로 도착). 단위는 µs이고, p50은 3회 중앙값(괄호는 3회 최소~최대), p99는 3회 중앙값이다. libhv는 busy-poll이 없어 빠졌다.
 
 | 클라이언트 | total p50 | total p99 | to_kernel p50 | to_kernel p99 | in_client p50 | in_client p99 |
 |---|---:|---:|---:|---:|---:|---:|

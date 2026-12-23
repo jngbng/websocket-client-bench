@@ -63,6 +63,9 @@ class LatencyRecorder {
     if (fd != last_fd_) [[unlikely]] {
       remember(fd);
     }
+    if (split_pending_) {
+      record_split(fd);
+    }
     if (opt_.ack != AckMode::kernel) {
       set_quickack(fd, opt_.ack == AckMode::quick);
     }
@@ -75,6 +78,9 @@ class LatencyRecorder {
  private:
   static void set_quickack(int fd, bool on);
   void remember(int fd);
+  void record_split(int fd);
+  void print_split() const;
+  void print_throughput() const;
   void print_acks() const;
   void report_interval(std::uint64_t now);
   [[noreturn]] void finish(int exit_code = 0);
@@ -91,8 +97,23 @@ class LatencyRecorder {
   std::uint64_t interval_count_ = 0;
   std::uint64_t interval_bytes_ = 0;
   std::uint64_t malformed_ = 0;
+  std::uint64_t total_bytes_ = 0;
+  std::uint64_t measured_from_ns_ = 0;  // first measured message
+  double cpu_at_start_s_ = 0;  // process CPU time then
   std::uint64_t negative_ = 0;
   int last_fd_ = -1;
+
+  // With LD_PRELOAD=librxstamp.so: the latency split at the kernel receive time.
+  using RxStampFn = std::uint64_t (*)(int);
+  RxStampFn rxstamp_last_ns_ = nullptr;
+  std::uint64_t (*rxstamp_reads_)() = nullptr;
+  hdr_histogram* to_kernel_hist_ = nullptr;  // scheduled send -> kernel received the data
+  hdr_histogram* in_client_hist_ = nullptr;  // kernel received -> callback
+  bool split_pending_ = false;  // record() measured a message; after_message() splits it
+  std::uint64_t split_sent_ns_ = 0;
+  std::uint64_t split_recv_ns_ = 0;
+  std::uint64_t no_stamp_ = 0;  // socket had no kernel stamp yet
+  std::uint64_t bad_stamp_ = 0;  // stamp before the send time or after the callback
   std::vector<int> fds_;  // sockets seen by after_message(), for the ACK count
 
   // A lost connection must not hang the run: the watchdog thread ends the

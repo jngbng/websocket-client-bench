@@ -249,6 +249,44 @@ $ ACK_MODES="quick delayed" TRANSPORTS="ws wss" POLL_MODES=busy ./scripts/run_pu
 
 loopback에서는 ACK 처리도 같은 컴퓨터의 CPU를 쓰므로, 여기서 본 차이가 실제 네트워크에서도 그대로 나온다고 볼 수는 없다.
 
+### 커널 도착 시각으로 지연 나누기 (`RXSTAMP=1`)
+
+`total`(예정된 송신 시각 → 콜백)만으로는 그중 얼마가 서버·커널·네트워크 몫이고 얼마가 클라이언트 몫인지 알 수 없다. `build/rxstamp/librxstamp.so`를 `LD_PRELOAD`로 넣으면 데이터가 커널에 도착한 시각(`SO_TIMESTAMPING` 소프트웨어 수신 시각)을 기록해, 지연을 두 구간으로 나눠 보여 준다.
+
+- `to_kernel`: 예정된 송신 시각 → 커널이 데이터를 받은 시각. 서버, loopback, 커널 수신 처리 몫이다. 클라이언트를 아무리 줄여도 이 아래로는 내려가지 않으므로, 이것이 이 환경에서의 **하한**이다.
+- `in_client`: 커널 수신 → 콜백. 깨어나기(epoll), 소켓 읽기, TLS 복호화, WebSocket 파싱이 모두 여기 들어간다. 라이브러리끼리 비교할 구간이다.
+
+```
+$ RXSTAMP=1 TRANSPORTS="ws wss" POLL_MODES=busy ./scripts/run_push.sh
+```
+
+라이브러리 코드는 고치지 않는다. 라이브러리가 부르는 `read`, `recv`, `recvfrom`, `readv`, `recvmsg`(`__read_chk` 등 포함)를 가로채 `recvmsg`로 바꿔 부르고, 반환값, errno, 데이터와 플래그는 그대로 돌려준다. 클라이언트 7종 모두 ws와 wss에서 시각이 잡히는 것을 확인했다. 비격리 측정에서 shim 유무에 따른 p50 차이는 ±0.7µs 이내로, 잡음과 구분되지 않았다.
+
+주의할 점:
+- 세 숫자의 분위수는 서로 더해지지 않는다. 메시지 하나에서는 `to_kernel + in_client = total`이지만, `to_kernel`의 p50과 `in_client`의 p50을 더해도 `total`의 p50이 아니다. 각각 따로 정렬한 분포이기 때문이다.
+- TCP는 읽기 한 번에 대해 마지막으로 읽은 세그먼트의 도착 시각만 알려 준다. 그래서 메시지에는 콜백 직전에 그 연결에서 마지막으로 성공한 읽기의 시각을 붙인다. 한 번에 여러 메시지를 읽었거나 미리 읽어 둔 버퍼에서 메시지를 꺼내면, 그 시각은 메시지의 실제 도착보다 늦을 수 있다. 즉 `to_kernel`은 상한, `in_client`는 하한이다.
+- wss에서는 TLS 레코드 단위로 읽으므로 복호화 시간이 `in_client`에 들어간다.
+- 커널 시각은 `CLOCK_REALTIME`이라 `CLOCK_MONOTONIC`으로 바꿔서 쓴다. 차이는 256개 시각마다 다시 잰다. NTP가 시계를 건너뛰게 하면 그 사이 메시지가 틀릴 수 있다. 송신보다 이르거나 콜백보다 늦은 시각은 `bad_stamp`으로 세고 기록하지 않는다.
+- libc를 거치지 않는 라이브러리(직접 syscall, io_uring, 정적 libc)는 시각을 얻지 못한다. 이때는 0으로 기록하지 않고 `split unavailable`로 표시한다.
+
+### 최대 수신 처리량 (`FLOOD=1`)
+
+`push_server --flood`는 일정 간격 없이 연결이 받아 주는 만큼 빠르게 보낸다. 한 번 쓸 때 `BURST`개 프레임을 묶고, 각 프레임에는 실제 송신 시각을 넣는다(지연은 대부분 대기 시간이 된다). 클라이언트는 `throughput msg/s=… MiB/s=… cpu=…%`를 출력하고, 서버는 끝날 때 자기 CPU 사용률을 출력한다. CPU 사용률은 코어 하나를 100%로 본다. 100%에 가까운 쪽이 병목이고, 둘 다 낮으면 loopback TCP(창 크기, 커널 복사)가 한계다.
+
+```
+$ FLOOD=1 BURST=16 POLL_MODES=sleep TRANSPORTS="ws wss" ./scripts/run_push.sh
+```
+
+### echo 처리량 (`scripts/run_echo.sh`)
+
+TL;DR 표의 원래 측정이다. `ws_echo_server`(uWebSockets)에 연결을 여러 개 열고 echo 응답 수를 센다. 연결 수와 payload를 바꿔 가며 돌리고, 클라이언트와 서버의 CPU 사용률도 함께 기록한다.
+
+```
+$ CONNECTIONS="2 500" PAYLOAD="512 1024" REPEAT=3 ./scripts/run_echo.sh
+```
+
+`results/echo-<시각>/summary.md`에 실행별 Msg/sec(첫 2초 구간을 뺀 중앙값)가 나온다. rawws와 beast_tuned는 push 모드만 지원하므로 빠진다. 비격리 측정에서는 500 연결에서도 서버가 코어 하나를 다 쓰지 않았다(40~64%). 즉 이 숫자가 서버 한계는 아니고, 왕복을 기다리는 시간이 섞인다. 수신 처리량만 보려면 `FLOOD=1`이 더 직접적이다.
+
 ### 코어 격리
 
 다른 프로세스가 측정 코어에 올라오면 꼬리 지연이 튄다. 재부팅 없이 systemd cgroup으로 일반 작업을 다른 코어로 몰아낼 수 있다(재부팅하면 원래대로 돌아온다):

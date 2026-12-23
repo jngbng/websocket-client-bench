@@ -9,6 +9,8 @@
 #   TRANSPORTS="ws wss" ./scripts/run_push.sh  # also over TLS (runs tagged <client>-wss)
 #   ACK_MODES="quick delayed" ./scripts/run_push.sh  # same ACK timing for every client (--tcp-ack)
 #   REPLAY=recordings/upbit.rec SPEED=1 ./scripts/run_push.sh  # recorded stream, looped; RATE etc. unused
+#   RXSTAMP=1 ./scripts/run_push.sh  # also split latency at the kernel receive time (build/rxstamp)
+#   FLOOD=1 BURST=16 ./scripts/run_push.sh  # most messages per second a client takes; RATE unused
 #
 # Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
 # and summary.txt with the "total" line of every run.
@@ -38,6 +40,10 @@ TRANSPORTS=${TRANSPORTS:-ws}
 CIPHER=${CIPHER:-}
 # default: kernel decides when to ACK, quick / delayed: --tcp-ack (runs tagged <client>-quick etc.)
 ACK_MODES=${ACK_MODES:-default}
+# 1: preload librxstamp.so into the client: "to_kernel" and "in_client" lines next to "total"
+RXSTAMP=${RXSTAMP:-0}
+# 1: push_server --flood, BURST frames per write; read the "throughput" line, not the latency
+FLOOD=${FLOOD:-0}
 
 declare -A BIN=(
   [beast]=boost_beast/beast_client
@@ -55,9 +61,19 @@ declare -A BIN=(
 )
 
 server_args=(--rate "$RATE" --payload "$PAYLOAD" --burst "$BURST")
+if [[ $FLOOD == 1 ]]; then
+  server_args=(--flood --payload "$PAYLOAD" --burst "$BURST")
+fi
 if [[ -n $REPLAY ]]; then
   [[ -r $REPLAY ]] || { echo "cannot read REPLAY=$REPLAY" >&2; exit 1; }
   server_args=(--replay "$REPLAY" --speed "$SPEED" --loop)
+fi
+
+preload=()
+if [[ $RXSTAMP == 1 ]]; then
+  shim=$BUILD_DIR/rxstamp/librxstamp.so
+  [[ -r $shim ]] || { echo "RXSTAMP=1 needs $shim (ninja -C $BUILD_DIR rxstamp)" >&2; exit 1; }
+  preload=(env "LD_PRELOAD=$(realpath "$shim")")
 fi
 
 if [[ -n $CIPHER ]]; then
@@ -78,7 +94,7 @@ mkdir -p "$OUT"
   echo "load: $(cat /proc/loadavg)"
   # Its periodic cleanup scans the whole table and stalls a core for ~3 ms (README).
   echo "nf_conntrack_buckets: $(cat /proc/sys/net/netfilter/nf_conntrack_buckets 2>/dev/null || echo n/a)"
-  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES REPLAY=$REPLAY SPEED=$SPEED CIPHER=$CIPHER"
+  echo "settings: SERVER_CPU=$SERVER_CPU CLIENT_CPU=$CLIENT_CPU CONNECTIONS=$CONNECTIONS RATE=$RATE PAYLOAD=$PAYLOAD BURST=$BURST WARMUP=$WARMUP DURATION=$DURATION REPEAT=$REPEAT POLL_MODES=$POLL_MODES TRANSPORTS=$TRANSPORTS ACK_MODES=$ACK_MODES REPLAY=$REPLAY SPEED=$SPEED CIPHER=$CIPHER RXSTAMP=$RXSTAMP FLOOD=$FLOOD"
   echo
   lscpu -e 2>/dev/null || true
 } >"$OUT/env.txt"
@@ -129,7 +145,7 @@ for rep in $(seq 1 "$REPEAT"); do
     done
 
     # The client exits on its own (or after a 5 s stall); timeout is the last resort.
-    client=(timeout $((WARMUP + DURATION + 60)) taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"
+    client=("${preload[@]}" timeout $((WARMUP + DURATION + 60)) taskset -c "$CLIENT_CPU" "$bin" --mode push --port "$PORT" --connections "$CONNECTIONS"
       --payload "$PAYLOAD" --warmup "$WARMUP" --duration "$DURATION" --hgrm "$OUT/$tag.hgrm" "${extra[@]}")
     if [[ $PERF == 1 ]]; then
       client=(perf stat -e task-clock,cycles,instructions,cache-misses,context-switches -o "$OUT/$tag.perf" "${client[@]}")

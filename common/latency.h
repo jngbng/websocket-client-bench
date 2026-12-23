@@ -107,6 +107,9 @@ class LatencyRecorder {
   using RxStampFn = std::uint64_t (*)(int);
   RxStampFn rxstamp_last_ns_ = nullptr;
   std::uint64_t (*rxstamp_reads_)() = nullptr;
+  std::uint64_t (*rxstamp_bytes_)() = nullptr;
+  std::uint64_t reads_at_start_ = 0;  // rxstamp counters at the first measured message
+  std::uint64_t bytes_at_start_ = 0;
   hdr_histogram* to_kernel_hist_ = nullptr;  // scheduled send -> kernel received the data
   hdr_histogram* in_client_hist_ = nullptr;  // kernel received -> callback
   bool split_pending_ = false;  // record() measured a message; after_message() splits it

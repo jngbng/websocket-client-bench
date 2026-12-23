@@ -152,18 +152,22 @@ def main():
     flood = env.exists() and "FLOOD=1" in env.read_text()
     if flood and any(r["tput"] for rs in runs.values() for r in rs):
         print()
-        print("Throughput (median over runs). CPU: % of one core; near 100% marks the side that set the pace.")
+        print("Throughput of the median run (by msg/s) with the range over runs. CPU: % of one core; near 100% marks the side that set the pace.")
         print()
-        print("| client | mode | msg/s | MiB/s | client cpu | server cpu |")
-        print("|---|---|---:|---:|---:|---:|")
+        print("| client | mode | msg/s (median run) | range | MiB/s | client cpu | server cpu |")
+        print("|---|---|---:|---|---:|---:|---:|")
+        pct = lambda v: "-" if v is None else f"{v:.0f}%"
         for (client, mode), rs in sorted(runs.items()):
-            ok = [r for r in rs if not r["failed"] and r["tput"]]
-            rate = med([r["tput"]["rate"] for r in ok])
-            mib = med([r["tput"]["mib"] for r in ok])
-            ccpu = med([r["tput"]["cpu"] for r in ok])
-            scpu = med([r["server_cpu"] for r in ok if r["server_cpu"] is not None])
-            pct = lambda v: "-" if v is None else f"{v:.0f}%"
-            print(f"| {client} | {mode} | {'-' if rate is None else f'{rate:,.0f}'} | {fmt(mib)} | {pct(ccpu)} | {pct(scpu)} |")
+            ok = sorted((r for r in rs if not r["failed"] and r["tput"]), key=lambda r: r["tput"]["rate"])
+            if not ok:
+                print(f"| {client} | {mode} | - | - | - | - | - |")
+                continue
+            # One run's numbers together: medians per column could mix a fast run's
+            # rate with a slow run's CPU.
+            mid = ok[(len(ok) - 1) // 2]
+            lo, hi = ok[0]["tput"]["rate"], ok[-1]["tput"]["rate"]
+            print(f"| {client} | {mode} | {mid['tput']['rate']:,.0f} | {lo / 1e6:.2f}M–{hi / 1e6:.2f}M | "
+                  f"{fmt(mid['tput']['mib'])} | {pct(mid['tput']['cpu'])} | {pct(mid['server_cpu'])} |")
 
     if args.runs:
         print()

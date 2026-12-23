@@ -100,6 +100,7 @@ LatencyRecorder::LatencyRecorder(std::string name, const CmdOpt& opt)
       }) {
   rxstamp_last_ns_ = reinterpret_cast<RxStampFn>(dlsym(RTLD_DEFAULT, "rxstamp_last_ns"));
   rxstamp_reads_ = reinterpret_cast<std::uint64_t (*)()>(dlsym(RTLD_DEFAULT, "rxstamp_reads"));
+  rxstamp_bytes_ = reinterpret_cast<std::uint64_t (*)()>(dlsym(RTLD_DEFAULT, "rxstamp_bytes"));
   if (rxstamp_last_ns_ != nullptr) {
     to_kernel_hist_ = make_hist();
     in_client_hist_ = make_hist();
@@ -145,6 +146,10 @@ void LatencyRecorder::record(std::uint64_t sent_ns, std::size_t payload_bytes, s
   if (measured_from_ns_ == 0) [[unlikely]] {
     measured_from_ns_ = recv_ns;
     cpu_at_start_s_ = cpu_seconds();
+    if (rxstamp_reads_ != nullptr && rxstamp_bytes_ != nullptr) {
+      reads_at_start_ = rxstamp_reads_();
+      bytes_at_start_ = rxstamp_bytes_();
+    }
   }
   const auto latency = static_cast<std::int64_t>(recv_ns - sent_ns);
   hdr_record_value(interval_hist_, latency);
@@ -207,7 +212,16 @@ void LatencyRecorder::print_split() const {
   }
   print_percentiles("to_kernel", name_, to_kernel_hist_);
   print_percentiles("in_client", name_, in_client_hist_);
-  std::printf("[%s] split no_stamp=%" PRIu64 " bad_stamp=%" PRIu64 "\n", name_.c_str(), no_stamp_, bad_stamp_);
+  std::printf("[%s] split no_stamp=%" PRIu64 " bad_stamp=%" PRIu64, name_.c_str(), no_stamp_, bad_stamp_);
+  if (rxstamp_reads_ != nullptr && rxstamp_bytes_ != nullptr && total_hist_->total_count != 0) {
+    // Socket reads that returned data while measuring; with TLS these are TLS bytes.
+    const std::uint64_t reads = rxstamp_reads_() - reads_at_start_;
+    const std::uint64_t bytes = rxstamp_bytes_() - bytes_at_start_;
+    std::printf(" reads_per_msg=%.2f bytes_per_read=%.0f",
+                static_cast<double>(reads) / static_cast<double>(total_hist_->total_count),
+                reads != 0 ? static_cast<double>(bytes) / static_cast<double>(reads) : 0.0);
+  }
+  std::printf("\n");
 }
 
 void LatencyRecorder::print_throughput() const {

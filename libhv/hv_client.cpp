@@ -108,8 +108,11 @@ int main(int argc, const char* const argv[]) {
   setlocale(LC_NUMERIC, "");
 
   if (cmd->busy_poll) {
-    // EventLoop::run() always blocks in hloop_process_events(loop, HLOOP_MAX_BLOCK_TIME)
-    // and libhv offers no hook to change that timeout.
+    // EventLoop::run() -> hloop_run() always waits up to HLOOP_MAX_BLOCK_TIME (100 ms,
+    // hard-coded in hloop.c), and a timer cannot shorten that below 1 ms. Calling the
+    // exported hloop_process_events(loop, 0) ourselves would skip what hloop_run() sets
+    // up (loop status, owner thread id, eventfds for runInLoop), which EventLoop and
+    // WebSocketClient rely on. So libhv runs only in sleep mode.
     std::cerr << "libhv: --busy-poll is not supported\n";
     return EXIT_FAILURE;
   }

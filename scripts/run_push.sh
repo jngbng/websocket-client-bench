@@ -10,7 +10,7 @@
 #   ACK_MODES="quick delayed" ./scripts/run_push.sh  # same ACK timing for every client (--tcp-ack)
 #   REPLAY=recordings/upbit.rec SPEED=1 ./scripts/run_push.sh  # recorded stream, looped; RATE etc. unused
 #   RXSTAMP=1 ./scripts/run_push.sh  # also split latency at the kernel receive time (build/rxstamp)
-#   FLOOD=1 BURST=16 ./scripts/run_push.sh  # most messages per second a client takes; RATE unused
+#   FLOOD=1 ./scripts/run_push.sh  # most messages per second a client takes; RATE unused
 #
 # Results go to results/<timestamp>/: env.txt, one log and .hgrm per run,
 # and summary.txt with the "total" line of every run.
@@ -24,7 +24,10 @@ PORT=${PORT:-9002}
 CONNECTIONS=${CONNECTIONS:-1}
 RATE=${RATE:-10000}  # msg/s per connection
 PAYLOAD=${PAYLOAD:-512}
-BURST=${BURST:-1}
+FLOOD=${FLOOD:-0}
+# FLOOD=1: 128 frames per write (~66 KB). With 16 (~8 KB) each write could leave as its own
+# TCP segment or be merged into ~56 KB ones, and runs flipped between the two (2x apart).
+BURST=${BURST:-$([[ $FLOOD == 1 ]] && echo 128 || echo 1)}
 REPLAY=${REPLAY:-}  # recording to replay instead of RATE/PAYLOAD/BURST
 SPEED=${SPEED:-1}
 WARMUP=${WARMUP:-2}
@@ -42,8 +45,7 @@ CIPHER=${CIPHER:-}
 ACK_MODES=${ACK_MODES:-default}
 # 1: preload librxstamp.so into the client: "to_kernel" and "in_client" lines next to "total"
 RXSTAMP=${RXSTAMP:-0}
-# 1: push_server --flood, BURST frames per write; read the "throughput" line, not the latency
-FLOOD=${FLOOD:-0}
+# FLOOD=1 (above): push_server --flood, BURST frames per write; read the "throughput" line, not the latency
 
 declare -A BIN=(
   [beast]=boost_beast/beast_client

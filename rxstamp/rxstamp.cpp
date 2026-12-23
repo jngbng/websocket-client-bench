@@ -151,7 +151,10 @@ bool stamped(int fd) {
   return ok;
 }
 
-void take_stamp(int fd, const msghdr& msg) {
+std::atomic<std::uint64_t> g_bytes{0};  // returned by stamped reads
+
+void take_stamp(int fd, const msghdr& msg, ssize_t n) {
+  g_bytes.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
   for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(const_cast<msghdr*>(&msg), c)) {
     if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMPING) {
       Stamps ts;
@@ -181,7 +184,7 @@ ssize_t stamped_recv(int fd, iovec* iov, int iovcnt, int flags, sockaddr* name, 
   const ssize_t n = real_recvmsg()(fd, &msg, flags);
   if (n > 0) {
     const int saved = errno;
-    take_stamp(fd, msg);
+    take_stamp(fd, msg, n);
     errno = saved;
   }
   if (n >= 0 && namelen != nullptr) {
@@ -226,6 +229,11 @@ __attribute__((visibility("default"))) std::uint64_t rxstamp_last_ns(int fd) {
 }
 
 // Reads from stamped sockets that returned data, with or without a stamp.
+// Bytes those reads returned.
+__attribute__((visibility("default"))) std::uint64_t rxstamp_bytes() {
+  return g_bytes.load(std::memory_order_relaxed);
+}
+
 __attribute__((visibility("default"))) std::uint64_t rxstamp_reads() {
   return g_calls[cStamps].load(std::memory_order_relaxed) + g_calls[cNoStamp].load(std::memory_order_relaxed);
 }
@@ -304,7 +312,7 @@ __attribute__((visibility("default"))) ssize_t recvmsg(int fd, msghdr* msg, int 
     const ssize_t n = real_recvmsg()(fd, msg, flags);
     if (n > 0) {
       const int saved = errno;
-      take_stamp(fd, *msg);
+      take_stamp(fd, *msg, n);
       errno = saved;
     }
     return n;
@@ -315,7 +323,7 @@ __attribute__((visibility("default"))) ssize_t recvmsg(int fd, msghdr* msg, int 
   const ssize_t n = real_recvmsg()(fd, msg, flags);
   if (n > 0) {
     const int saved = errno;
-    take_stamp(fd, *msg);
+    take_stamp(fd, *msg, n);
     errno = saved;
   }
   msg->msg_control = nullptr;
